@@ -1,0 +1,22 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Runtime logs & local generated files
+logs/
+*.log
+engine_custom_args.json
+
+# Archives & local installers
+*.zip
+*.exe
+
+# Local tooling / scratch
+.gemini/
+.impeccable/
+_live-mockup/
+_svref/
+.tmp_gif/
+.DS_Store
+Thumbs.db

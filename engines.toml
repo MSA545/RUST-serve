@@ -1,0 +1,30 @@
+# serve-win engine catalog + router config.
+# First-run template: startup discovery fills cmd/version from local llama.cpp
+# folders; replace CHANGE-ME manually if no sibling install is found.
+
+[router]
+port = 8090
+auto_swap = true          # single-active: swap engine pas ada request model dorman
+[router.swap]
+drain_timeout_s = 30
+swap_timeout_s = 150
+
+# --- llama.cpp official ---
+[[engines]]
+name = "llama-official"
+cmd = "CHANGE-ME"
+repo = "ggml-org/llama.cpp"
+args = ["serve", "--host", "127.0.0.1", "--port", "9931", "--alias", "default", "--jinja", "--model", ""]
+port = 9931
+enabled = false
+models = []
+
+# --- llama.cpp prismml fork ---
+[[engines]]
+name = "llama-prismml"
+cmd = "CHANGE-ME"
+repo = "PrismML-Eng/llama.cpp"
+args = ["--host", "127.0.0.1", "--port", "8091", "--alias", "default", "--jinja", "--model", ""]
+port = 8091
+enabled = false
+models = []
