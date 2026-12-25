@@ -56,6 +56,12 @@ enum EngineFilter {
     Installed,
 }
 
+pub(crate) struct InstallModalState {
+    pub(crate) engine: String,
+    pub(crate) engine_dir: String,
+    pub(crate) cudart_dir: String,
+}
+
 struct ServeApp {
     state: Arc<router::AppState>,
     view: View,
@@ -78,6 +84,7 @@ struct ServeApp {
     selected_model_engine: HashMap<String, String>,
     update_notice: Arc<std::sync::Mutex<Option<(String, bool)>>>,
     engines_foot_flash: Option<(String, bool, Instant)>,
+    install_modal: Option<InstallModalState>,
     // Models view state
     model_search: String,
     model_engine_filter: String,
@@ -160,6 +167,7 @@ impl ServeApp {
             selected_model_engine: HashMap::new(),
             update_notice: Arc::new(std::sync::Mutex::new(None)),
             engines_foot_flash: None,
+            install_modal: None,
             model_search: String::new(),
             model_engine_filter: "all".to_string(),
             focus_model_search: false,
@@ -386,6 +394,11 @@ impl ServeApp {
             *locks::lock_recover(&notice) = Some((msg, true));
         });
     }
+
+    pub(crate) fn stop_all_engines(&mut self) {
+        self.rt.block_on(self.state.mgr.stop_all());
+        *locks::lock_recover(&self.state.active_model) = None;
+    }
 }
 
 impl eframe::App for ServeApp {
@@ -511,6 +524,7 @@ impl eframe::App for ServeApp {
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.style_mut().spacing.item_spacing.x = 4.0;
                     if footer_icon_btn(ui, Glyph::Power, "Quit", false, true) {
+                        self.stop_all_engines();
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     let log_active = self.view == View::Log;
@@ -526,6 +540,10 @@ impl eframe::App for ServeApp {
         });
 
         ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    fn on_exit(&mut self) {
+        self.stop_all_engines();
     }
 }
 
@@ -1088,7 +1106,7 @@ fn main() -> anyhow::Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     let listener = rt.block_on(tokio::net::TcpListener::bind(&addr))?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let server = rt.spawn(async move {
+    let mut server = rt.spawn(async move {
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
@@ -1160,7 +1178,12 @@ fn main() -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("eframe: {}", e))?;
 
     let _ = shutdown_tx.send(());
-    let _ = rt.block_on(server);
+    rt.block_on(async {
+        if tokio::time::timeout(Duration::from_secs(3), &mut server).await.is_err() {
+            server.abort();
+            let _ = server.await;
+        }
+    });
     rt.block_on(state.mgr.stop_all());
     rt.shutdown_background();
     Ok(())

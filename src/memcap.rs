@@ -58,14 +58,39 @@ extern "system" {
     fn GetLastError() -> u32;
 }
 
+/// `root_pids` plus every descendant (any process name), via `parent()` BFS.
+fn descendant_pids(sys: &System, roots: &[u32]) -> std::collections::HashSet<u32> {
+    let mut seen: std::collections::HashSet<u32> = roots.iter().copied().collect();
+    let mut frontier: Vec<u32> = roots.to_vec();
+    while !frontier.is_empty() {
+        let mut next = Vec::new();
+        for pid in frontier.drain(..) {
+            for proc_ in sys.processes().values() {
+                if proc_.parent().is_some_and(|p| p.as_u32() == pid) {
+                    let child = proc_.pid().as_u32();
+                    if seen.insert(child) {
+                        next.push(child);
+                    }
+                }
+            }
+        }
+        frontier = next;
+    }
+    seen
+}
+
 /// Terapkan hard working-set cap (min 512 MiB, max 4 GiB, flag 0x8) ke semua proses llama aktif.
-pub fn cap_llama_processes() -> CapReport {
+pub fn cap_llama_processes(root_pids: &[u32]) -> CapReport {
     let mut report = CapReport::default();
+    if root_pids.is_empty() {
+        return report;
+    }
     let sys = System::new_with_specifics(
         RefreshKind::new().with_processes(ProcessRefreshKind::new()),
     );
+    let allowed = descendant_pids(&sys, root_pids);
     for (pid, proc_) in sys.processes() {
-        if !is_llama_proc(proc_.name()) {
+        if !allowed.contains(&pid.as_u32()) || !is_llama_proc(proc_.name()) {
             continue;
         }
         let pid_u32 = pid.as_u32();
@@ -127,5 +152,12 @@ mod tests {
             failed: vec![],
         };
         assert_eq!(r.summary(), "Capped 1 proc -> 4 GiB · 1 need Admin");
+    }
+
+    #[test]
+    fn empty_roots_caps_nothing() {
+        let r = cap_llama_processes(&[]);
+        assert!(r.capped.is_empty() && r.denied.is_empty() && r.failed.is_empty());
+        assert_eq!(r.summary(), "No llama process running");
     }
 }

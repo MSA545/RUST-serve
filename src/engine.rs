@@ -1,9 +1,10 @@
 use crate::config::EngineCfg;
 use anyhow::{bail, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System};
 use tokio::sync::Mutex;
 
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -87,6 +88,41 @@ fn spawn_entry(cfg: &EngineCfg) -> Result<ProcEntry> {
     Ok((child, cfg.clone(), stdin))
 }
 
+/// Kill managed `llama*` descendants of `root` (e.g. `serve-child` spawned by
+/// the `llama.exe serve` loader), deepest first. The caller snapshots before
+/// killing the root, so reparenting after root death cannot lose the chain.
+fn kill_descendants(root: u32) {
+    let sys = System::new_with_specifics(
+        RefreshKind::new().with_processes(ProcessRefreshKind::new()),
+    );
+    let mut visited: HashSet<u32> = HashSet::new();
+    let mut frontier = vec![root];
+    let mut kill: Vec<u32> = Vec::new();
+    while !frontier.is_empty() {
+        let mut next = Vec::new();
+        for pid in frontier.drain(..) {
+            if !visited.insert(pid) {
+                continue;
+            }
+            for proc_ in sys.processes().values() {
+                if proc_.parent().is_some_and(|p| p.as_u32() == pid) {
+                    let child = proc_.pid().as_u32();
+                    if child != root && crate::memcap::is_llama_proc(proc_.name()) {
+                        kill.push(child);
+                    }
+                    next.push(child);
+                }
+            }
+        }
+        frontier = next;
+    }
+    for pid in kill.into_iter().rev() {
+        if let Some(proc_) = sys.process(Pid::from(pid as usize)) {
+            let _ = proc_.kill();
+        }
+    }
+}
+
 impl Manager {
     async fn rollback_error(
         &self,
@@ -113,6 +149,7 @@ impl Manager {
 
     pub async fn stop_returning_cfg(&self, name: &str) -> Option<EngineCfg> {
         if let Some((mut c, cfg, _stdin)) = self.procs.lock().await.remove(name) {
+            kill_descendants(c.id());
             let _ = c.kill();
             let _ = c.wait(); // reap: pastiin proses exit (VRAM bebas) sebelum engine baru start
             Some(cfg)
@@ -143,6 +180,27 @@ impl Manager {
             procs.remove(name);
         }
         running
+    }
+
+    /// PIDs of currently running managed engines (dead entries are pruned).
+    pub async fn active_pids(&self) -> Vec<u32> {
+        let mut procs = self.procs.lock().await;
+        procs.retain(|_, (child, _, _)| {
+            child.try_wait().map(|t| t.is_none()).unwrap_or(true)
+        });
+        procs.values().map(|(child, _, _)| child.id()).collect()
+    }
+
+    /// Stored `spawn_cfg.args` for a running engine, if any.
+    pub async fn stored_args(&self, name: &str) -> Option<Vec<String>> {
+        let mut procs = self.procs.lock().await;
+        let entry = procs.get_mut(name)?;
+        if entry.0.try_wait().map(|t| t.is_none()).unwrap_or(true) {
+            Some(entry.1.args.clone())
+        } else {
+            procs.remove(name);
+            None
+        }
     }
 }
 

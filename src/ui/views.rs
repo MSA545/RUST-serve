@@ -176,16 +176,31 @@ impl crate::ServeApp {
         if menu_row(ui, Glyph::Engines, "Engines", None, MUTED, true) {
             self.view = View::Engines;
         }
-        let cap_hint = self.cap_status.as_deref().unwrap_or("4 GiB max");
-        let cap_col = if self.cap_status.is_some() { CYAN } else { MUTED };
-        if menu_row(ui, Glyph::Gauge, "Llama Memory Cap", Some(cap_hint), cap_col, false) {
-            let summary = memcap::cap_llama_processes().summary();
+        let cap_eligible = self.rt.block_on(async {
+            for name in self.state.cfg.engines.iter().map(|e| e.name.clone()) {
+                if let Some(args) = self.state.mgr.stored_args(&name).await {
+                    if router::args_have_qwen4_ngram_ple(&args) {
+                        return true;
+                    }
+                }
+            }
+            false
+        });
+        let (cap_hint, cap_col) = if cap_eligible {
+            (self.cap_status.as_deref().unwrap_or("4 GiB max"), if self.cap_status.is_some() { CYAN } else { MUTED })
+        } else {
+            ("Qwen4 PLE only", MUTED)
+        };
+        if cap_eligible && menu_row(ui, Glyph::Gauge, "Llama Memory Cap", Some(cap_hint), cap_col, false) {
+            let pids = self.rt.block_on(self.state.mgr.active_pids());
+            let summary = memcap::cap_llama_processes(&pids).summary();
             self.push_log(format!("memcap: {}", summary));
             self.cap_status = Some(summary);
+        } else if !cap_eligible {
+            let _ = menu_row(ui, Glyph::Gauge, "Llama Memory Cap", Some(cap_hint), cap_col, false);
         }
         if menu_row(ui, Glyph::Stop, "Stop Servers", None, MUTED, false) {
-            self.rt.block_on(self.state.mgr.stop_all());
-            *locks::lock_recover(&self.state.active_model) = None;
+            self.stop_all_engines();
             self.last_refresh = Instant::now() - Duration::from_secs(2);
             self.push_log("stopped all active engines");
         }
@@ -577,6 +592,89 @@ impl crate::ServeApp {
             self.args_editor = Some((eng_name, selection, drafts));
         }
     }
+    fn show_install_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut st) = self.install_modal.take() else { return };
+        let screen = ctx.content_rect();
+        let mut close = false;
+        let modal_id = egui::Id::unique("install_modal");
+        let modal_resp = egui::Modal::new(modal_id)
+            .area(egui::Modal::default_area(modal_id).order(egui::Order::Middle))
+            .backdrop_color(Color32::from_rgba_unmultiplied(14, 15, 18, 184))
+            .frame(
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(0x23, 0x25, 0x2c))
+                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                    .corner_radius(6.0)
+                    .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(165) })
+                    .inner_margin(Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(screen.width() - 24.0 - 30.0);
+                ui.label(egui::RichText::new(format!("Install {}", st.engine)).size(13.0).strong().color(FG));
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Download latest").size(12.0).strong().color(CYAN_SUB));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Engine folder").size(11.0).color(MUTED));
+                    ui.add(egui::TextEdit::singleline(&mut st.engine_dir).desired_width(200.0));
+                    if sh_button(ui, "Browse", false, true).clicked() {
+                        if let Some(f) = self.rt.block_on(rfd::AsyncFileDialog::new().pick_folder()) {
+                            st.engine_dir = f.path().to_string_lossy().into_owned();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("cudart folder").size(11.0).color(MUTED));
+                    ui.add(egui::TextEdit::singleline(&mut st.cudart_dir).desired_width(200.0));
+                    if sh_button(ui, "Browse", false, true).clicked() {
+                        if let Some(f) = self.rt.block_on(rfd::AsyncFileDialog::new().pick_folder()) {
+                            st.cudart_dir = f.path().to_string_lossy().into_owned();
+                        }
+                    }
+                });
+                if sh_button(ui, "Download & Install", true, true).clicked() {
+                    let nm = st.engine.clone();
+                    let engine_dest = std::path::PathBuf::from(st.engine_dir.clone());
+                    let cudart_dest = std::path::PathBuf::from(st.cudart_dir.clone());
+                    if engine_dest.as_os_str().is_empty() || cudart_dest.as_os_str().is_empty() {
+                        *locks::lock_recover(&self.update_notice) = Some((format!("{nm}: pick both folders first"), true));
+                    } else {
+                        self.removed_engines.remove(&nm);
+                        *locks::lock_recover(&self.update_notice) = Some((format!("{nm}: downloading & installing..."), false));
+                        let st_bg = Arc::clone(&self.state);
+                        let unotice = Arc::clone(&self.update_notice);
+                        self.rt.spawn(async move {
+                            match update::install_llama_fresh(st_bg, nm.clone(), engine_dest, cudart_dest).await {
+                                Ok(v) => *locks::lock_recover(&unotice) = Some((format!("{nm}: installed {v}"), false)),
+                                Err(err) => *locks::lock_recover(&unotice) = Some((format!("{nm}: install failed: {err}"), true)),
+                            }
+                        });
+                        close = true;
+                    }
+                }
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Use existing folder").size(12.0).strong().color(CYAN_SUB));
+                if sh_button(ui, "Pick existing llama folder", false, true).clicked() {
+                    if let Some(folder) = self.rt.block_on(rfd::AsyncFileDialog::new().pick_folder()) {
+                        let dir = folder.path().to_string_lossy().into_owned();
+                        let nm = st.engine.clone();
+                        self.removed_engines.remove(&nm);
+                        let st_bg = Arc::clone(&self.state);
+                        let unotice = Arc::clone(&self.update_notice);
+                        self.rt.spawn(async move {
+                            if let Err(err) = router::install_engine_dir(st_bg, nm.clone(), dir).await {
+                                *locks::lock_recover(&unotice) = Some((format!("{nm}: install failed: {err}"), true));
+                            }
+                        });
+                        close = true;
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if sh_button(ui, "Cancel", false, true).clicked() { close = true; }
+                });
+            });
+        if modal_resp.should_close() { close = true; }
+        if !close { self.install_modal = Some(st); }
+    }
     /// Persist custom args to disk and sync live into `AppState` on success.
     fn persist_custom_args(&mut self) -> Result<(), String> {
         custom_args::save_engine_custom_args(&self.state.cfg_path, &self.engine_custom_args)
@@ -732,7 +830,7 @@ impl crate::ServeApp {
                         let btn_lbl = if installed {
                             if running { "Stop" } else { "Start" }
                         } else {
-                            "Install"
+                            if is_updating { "Installing..." } else { "Install" }
                         };
                         let btn_w = ui
                             .painter()
@@ -821,33 +919,26 @@ impl crate::ServeApp {
                                     }
                                 }
                             } else {
-                                let (col, border) = if gated {
+                                let install_disabled = gated || is_updating;
+                                let (col, border) = if install_disabled {
                                     (MUTED, BORDER)
                                 } else {
                                     (CYAN, Color32::from_rgba_unmultiplied(118, 179, 189, 85))
                                 };
                                 let b = ui.add_enabled(
-                                    !gated,
-                                    egui::Button::new(egui::RichText::new("Install").size(11.0).color(col))
+                                    !install_disabled,
+                                    egui::Button::new(egui::RichText::new(btn_lbl).size(11.0).color(col))
                                         .fill(SECONDARY)
                                         .stroke(Stroke::new(1.0_f32, border))
                                         .corner_radius(4.0),
                                 );
                                 if b.clicked() {
-                                    if let Some(folder) = self.rt.block_on(rfd::AsyncFileDialog::new().pick_folder()) {
-                                        let dir = folder.path().to_string_lossy().into_owned();
-                                        self.removed_engines.remove(&e.name);
-                                        let st = Arc::clone(&self.state);
-                                        let nm = e.name.clone();
-                                        let unotice = Arc::clone(&self.update_notice);
-                                        let dir_bg = dir.clone();
-                                        self.rt.spawn(async move {
-                                            if let Err(err) = router::install_engine_dir(st, nm.clone(), dir_bg).await {
-                                                *locks::lock_recover(&unotice) = Some((format!("{}: install failed: {}", nm, err), true));
-                                            }
-                                        });
-                                        self.push_log(format!("{}: install dir set -> {}", e.name, dir));
-                                    }
+                                    let cudart_dir = self.state.cfg.engines.iter().find(|x| x.name == e.name).and_then(|x| x.cudart_root.clone()).unwrap_or_default();
+                                    self.install_modal = Some(crate::InstallModalState {
+                                        engine: e.name.clone(),
+                                        engine_dir: String::new(),
+                                        cudart_dir,
+                                    });
                                 }
                             }
                         });
@@ -1097,6 +1188,7 @@ impl crate::ServeApp {
             });
 
         self.show_args_modal(ui.ctx());
+        self.show_install_modal(ui.ctx());
         // Footer
         let avail = ui.available_height();
         if avail > 24.0 {

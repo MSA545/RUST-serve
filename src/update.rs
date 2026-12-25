@@ -5,6 +5,7 @@ use crate::router::AppState;
 use crate::toml_edit::set_toml_fields;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -293,6 +294,304 @@ pub fn select_llama_release(
     anyhow::bail!("no compatible win-cuda-x64 zip asset across {} release(s)", releases.len())
 }
 
+/// Pick a Windows CUDA x64 `cudart*.zip` for `exact_cuda`: exact (major, minor)
+/// preferred, same-major fallback. Returns the asset `Value` so callers reuse
+/// `name` / `browser_download_url` / `size`.
+pub(crate) fn select_cudart_asset<'a>(
+    assets: &'a [Value],
+    exact_cuda: (u32, u32),
+) -> Option<&'a Value> {
+    let mut fallback: Option<&Value> = None;
+    for a in assets {
+        let name = a["name"].as_str().unwrap_or("");
+        let url = a["browser_download_url"].as_str().unwrap_or("");
+        let lower = name.to_ascii_lowercase();
+        if !lower.starts_with("cudart")
+            || !lower.ends_with(".zip")
+            || !lower.contains("win")
+            || !lower.contains("x64")
+            || !lower.contains("cuda")
+            || url.is_empty()
+        {
+            continue;
+        }
+        let Some(ver) = parse_cuda_version(&lower) else { continue };
+        if ver == exact_cuda {
+            return Some(a);
+        }
+        if ver.0 == exact_cuda.0 && fallback.is_none() {
+            fallback = Some(a);
+        }
+    }
+    fallback
+}
+
+fn has_cudart_major(dir: &std::path::Path, major: u32) -> bool {
+    std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&format!("cudart64_{major}.dll"))
+        })
+}
+
+fn is_cuda_runtime_dll(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.ends_with(".dll") && (n.starts_with("cudart") || n.starts_with("cublas") || n.starts_with("gemm"))
+}
+
+fn copy_dlls_skip_existing(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    cuda_only: bool,
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let p = entry?.path();
+        let Some(fname) = p.file_name() else { continue };
+        let fname_str = fname.to_string_lossy();
+        let keep = if cuda_only {
+            is_cuda_runtime_dll(&fname_str)
+        } else {
+            p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+        };
+        if !keep {
+            continue;
+        }
+        let target = dst.join(fname);
+        if !target.exists() {
+            std::fs::copy(&p, &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Fresh install: download latest win-cuda-x64 zip (+ cudart if needed) into
+/// `engine_dest`, probe, then persist. `run_llama_update` is untouched.
+/// Any failure before rename leaves config and `engine_dest` untouched.
+pub async fn install_llama_fresh(
+    state: Arc<AppState>,
+    name: String,
+    engine_dest: PathBuf,
+    cudart_dest: PathBuf,
+) -> Result<String, String> {
+    let Some(e) = state.cfg.engines.iter().find(|e| e.name == name) else {
+        return Err(format!("unknown engine '{}'", name));
+    };
+    let Some(repo) = e.repo.clone() else {
+        return Err(format!("engine '{}' has no repo configured", name));
+    };
+    if !is_llama_repo(Some(&repo)) {
+        return Err(format!("engine '{}' is not a llama.cpp repo", name));
+    }
+    if engine_dest.exists()
+        && (!engine_dest.is_dir()
+            || std::fs::read_dir(&engine_dest).map(|mut d| d.next().is_some()).unwrap_or(true))
+    {
+        return Err(format!(
+            "engine dest '{}' exists and is not empty",
+            engine_dest.display()
+        ));
+    }
+    let target_canon = std::fs::canonicalize(&engine_dest)
+        .unwrap_or_else(|_| engine_dest.clone())
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    for other in &state.cfg.engines {
+        if other.name == name {
+            continue;
+        }
+        let other_cmd = crate::router::effective_cmd(&state, other);
+        if other_cmd.trim().is_empty() || other_cmd.contains("CHANGE-ME") {
+            continue;
+        }
+        if let Some(parent) = std::path::Path::new(&other_cmd).parent() {
+            let other_canon = std::fs::canonicalize(parent)
+                .unwrap_or_else(|_| parent.to_path_buf())
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            if other_canon == target_canon {
+                return Err(format!(
+                    "directory '{}' is already used by '{}'",
+                    engine_dest.display(),
+                    other.name
+                ));
+            }
+        }
+    }
+    if engine_dest == cudart_dest {
+        return Err("engine dest and cudart dest must be different folders".into());
+    }
+    {
+        let mut upd = state.updating.lock().await;
+        if !upd.insert(name.clone()) {
+            return Err(format!("'{}' install/update already in progress", name));
+        }
+    }
+    let parent = engine_dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    if let Err(e) = std::fs::create_dir_all(&parent) {
+        state.updating.lock().await.remove(&name);
+        return Err(format!("create parent {}: {e}", parent.display()));
+    }
+    let pid = std::process::id();
+    let stem = engine_dest
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "engine".into());
+    let engine_staging = parent.join(format!(".{stem}.staging-{pid}"));
+    let cudart_staging = parent.join(format!(".{name}.cudart.staging-{pid}"));
+    let mut temp_zips: Vec<PathBuf> = Vec::new();
+    let result: anyhow::Result<String> = async {
+        use std::io::Write;
+        let client = &state.http;
+        let rel_val: Value = client
+            .get(format!("https://api.github.com/repos/{repo}/releases?per_page=10"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let releases = rel_val
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("unexpected GitHub releases response"))?;
+        let preferred = preferred_cuda_for_engine(&state, e, None);
+        let (tag, aname, url, expected_size) = select_llama_release(releases, preferred)?;
+        let Some(engine_cuda) = parse_cuda_version(&aname) else {
+            anyhow::bail!("could not parse CUDA version from {aname}");
+        };
+        let zip_path = parent.join(format!(".{name}.{aname}.fresh-{pid}.zip"));
+        temp_zips.push(zip_path.clone());
+        {
+            let mut zip_file = std::fs::File::create(&zip_path)?;
+            let mut resp = client.get(&url).send().await?.error_for_status()?;
+            let mut downloaded: u64 = 0;
+            while let Some(chunk) = resp.chunk().await? {
+                zip_file.write_all(&chunk)?;
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+            }
+            zip_file.flush()?;
+            if expected_size > 0 && downloaded != expected_size {
+                anyhow::bail!("download size mismatch for {aname}: got {downloaded}, expected {expected_size}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&engine_staging);
+        std::fs::create_dir_all(&engine_staging)?;
+        {
+            let mut zip_reader = std::fs::File::open(&zip_path)?;
+            extract_zip(&mut zip_reader, &engine_staging)?;
+        }
+        let _ = std::fs::remove_file(&zip_path);
+        let cudart_name = format!("cudart64_{}.dll", engine_cuda.0);
+        if !engine_staging.join(&cudart_name).is_file() {
+            if has_cudart_major(&cudart_dest, engine_cuda.0) {
+                copy_dlls_skip_existing(&cudart_dest, &engine_staging, true)?;
+            } else {
+                let release = releases
+                    .iter()
+                    .find(|r| r["tag_name"].as_str() == Some(tag.as_str()))
+                    .ok_or_else(|| anyhow::anyhow!("release {tag} disappeared"))?;
+                let assets = release["assets"].as_array().cloned().unwrap_or_default();
+                let Some(cudart_asset) = select_cudart_asset(&assets, engine_cuda) else {
+                    anyhow::bail!("no cudart asset for CUDA {engine_cuda:?} and {cudart_name} missing");
+                };
+                let cname = cudart_asset["name"].as_str().unwrap_or("cudart.zip");
+                let curl = cudart_asset["browser_download_url"].as_str().unwrap_or("");
+                let csize = cudart_asset["size"].as_u64().unwrap_or(0);
+                let czip = parent.join(format!(".{name}.{cname}.fresh-{pid}.zip"));
+                temp_zips.push(czip.clone());
+                {
+                    let mut cfile = std::fs::File::create(&czip)?;
+                    let mut cresp = client.get(curl).send().await?.error_for_status()?;
+                    let mut cdl: u64 = 0;
+                    while let Some(chunk) = cresp.chunk().await? {
+                        cfile.write_all(&chunk)?;
+                        cdl = cdl.saturating_add(chunk.len() as u64);
+                    }
+                    cfile.flush()?;
+                    if csize > 0 && cdl != csize {
+                        anyhow::bail!("cudart download size mismatch: got {cdl}, expected {csize}");
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&cudart_staging);
+                std::fs::create_dir_all(&cudart_staging)?;
+                {
+                    let mut czr = std::fs::File::open(&czip)?;
+                    extract_zip(&mut czr, &cudart_staging)?;
+                }
+                let _ = std::fs::remove_file(&czip);
+                copy_dlls_skip_existing(&cudart_staging, &cudart_dest, false)?;
+                copy_dlls_skip_existing(&cudart_staging, &engine_staging, false)?;
+                let _ = std::fs::remove_dir_all(&cudart_staging);
+            }
+        } else if !has_cudart_major(&cudart_dest, engine_cuda.0) {
+            copy_dlls_skip_existing(&engine_staging, &cudart_dest, true)?;
+        }
+        let exe_name = crate::probe::exe_name_for_engine(&name);
+        let exe_path = engine_staging.join(exe_name);
+        if !exe_path.is_file() {
+            anyhow::bail!("extracted staging has no {exe_name}");
+        }
+        let st_probe = Arc::clone(&state);
+        let ep = exe_path.clone();
+        let probed = tokio::task::spawn_blocking(move || st_probe.probe_engine_cmd(&ep))
+            .await
+            .map_err(|e| anyhow::anyhow!("probe task failed: {e}"))?;
+        let Some(build) = probed else {
+            anyhow::bail!("'{}' failed --version probe", exe_path.display());
+        };
+        if engine_dest.exists() {
+            std::fs::remove_dir(&engine_dest)?;
+        }
+        if let Err(e) = std::fs::rename(&engine_staging, &engine_dest) {
+            let _ = std::fs::create_dir_all(&engine_dest);
+            return Err(anyhow::anyhow!("rename staging -> dest failed: {e}"));
+        }
+        let exe_str = engine_dest.join(exe_name).to_string_lossy().into_owned();
+        let norm_ver = crate::probe::normalize_build(build);
+        let cudart_str = cudart_dest.to_string_lossy().into_owned();
+        set_toml_fields(
+            &state.cfg_path,
+            &name,
+            &[
+                ("cmd", toml::Value::String(exe_str.clone())),
+                ("version", toml::Value::String(norm_ver.clone())),
+                ("cwd", toml::Value::String(engine_dest.to_string_lossy().into_owned())),
+                ("enabled", toml::Value::Boolean(true)),
+                ("cudart_root", toml::Value::String(cudart_str.clone())),
+            ],
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        crate::locks::write_recover(&state.cmd_override).insert(name.clone(), exe_str);
+        crate::locks::write_recover(&state.enabled_override).insert(name.clone(), true);
+        state.cudart_roots.lock().await.insert(name.clone(), cudart_str);
+        if let Some(eng) = state.cfg.engines.iter().find(|e| e.name == name) {
+            if crate::detect::gate_ok(eng.hardware_gate.as_ref(), crate::detect::max_compute_cap()) {
+                crate::locks::write_recover(&state.routable).insert(name.clone());
+            }
+        }
+        state.versions.lock().await.insert(name.clone(), norm_ver.clone());
+        Ok(norm_ver)
+    }
+    .await;
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&engine_staging);
+        let _ = std::fs::remove_dir_all(&cudart_staging);
+        for z in &temp_zips {
+            let _ = std::fs::remove_file(z);
+        }
+    }
+    state.updating.lock().await.remove(&name);
+    result.map_err(|e| e.to_string())
+}
+
 fn update_log_path(cfg_path: &std::path::Path, name: &str) -> std::path::PathBuf {
     let dir = cfg_path
         .parent()
@@ -557,9 +856,9 @@ pub(crate) fn copy_cudart(root: &std::path::Path, target: &std::path::Path) -> a
     if !root.is_dir() { return Ok(()); }
     for entry in std::fs::read_dir(root)? {
         let p = entry?.path();
-        let n = p.file_name().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if n.ends_with(".dll") && (n.starts_with("cudart") || n.starts_with("cublas") || n.starts_with("gemm")) {
-            std::fs::copy(&p, target.join(p.file_name().unwrap()))?;
+        let Some(fname) = p.file_name() else { continue };
+        if is_cuda_runtime_dll(&fname.to_string_lossy()) {
+            std::fs::copy(&p, target.join(fname))?;
         }
     }
     Ok(())
@@ -567,7 +866,7 @@ pub(crate) fn copy_cudart(root: &std::path::Path, target: &std::path::Path) -> a
 
 #[cfg(test)]
 mod tests {
-    use super::should_offer_update;
+    use super::{select_cudart_asset, should_offer_update};
 
     #[test]
     fn should_offer_update_cases() {
@@ -578,5 +877,47 @@ mod tests {
         assert!(!should_offer_update("nightly-2026", Some(13689), Some("b13689")));
         assert!(should_offer_update("b13700", None, Some("b13689")));
         assert!(should_offer_update("v2.0", None, Some("v1.0")));
+    }
+    #[test]
+    fn select_cudart_asset_exact_and_fallback() {
+        let mk = |name: &str| serde_json::json!({"name": name, "browser_download_url": format!("https://example.invalid/{name}")});
+        let assets = vec![
+            mk("llama-b13700-bin-win-cuda-13.5-x64.zip"),
+            mk("cudart-llama-bin-win-cuda-13.1-x64.zip"),
+            mk("cudart-llama-bin-win-cuda-13.5-x64.zip"),
+            mk("cudart-llama-bin-win-cuda-12.4-x64.zip"),
+        ];
+        assert_eq!(
+            select_cudart_asset(&assets, (13, 5)).map(|a| a["name"].as_str()),
+            Some(Some("cudart-llama-bin-win-cuda-13.5-x64.zip"))
+        );
+        // Exact missing: same-major fallback (13.1, not 12.4).
+        assert_eq!(
+            select_cudart_asset(&assets, (13, 3)).map(|a| a["name"].as_str()),
+            Some(Some("cudart-llama-bin-win-cuda-13.1-x64.zip"))
+        );
+        // Wrong major only: no fallback across majors.
+        assert_eq!(select_cudart_asset(&assets, (11, 8)), None);
+    }
+    #[test]
+    fn copy_dlls_cuda_only_filters_engine_plugins() {
+        let base = std::env::temp_dir().join(format!("rust-serve-cudart-test-{}", std::process::id()));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        for f in ["cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll", "ggml-cuda.dll", "llama.dll", "mtmd.dll"] {
+            std::fs::write(src.join(f), b"new").unwrap();
+        }
+        std::fs::write(dst.join("cudart64_12.dll"), b"existing").unwrap();
+        super::copy_dlls_skip_existing(&src, &dst, true).unwrap();
+        assert_eq!(std::fs::read(dst.join("cudart64_12.dll")).unwrap(), b"existing");
+        assert!(dst.join("cublas64_12.dll").is_file());
+        assert!(dst.join("cublasLt64_12.dll").is_file());
+        assert!(!dst.join("ggml-cuda.dll").exists());
+        assert!(!dst.join("llama.dll").exists());
+        assert!(!dst.join("mtmd.dll").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

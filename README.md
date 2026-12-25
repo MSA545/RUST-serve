@@ -24,29 +24,36 @@
 - **Multi-engine management** — manage official `llama.cpp` and forks (e.g. PrismML) from a single `engines.toml` catalog with first-run local discovery and built-in GitHub release updates (+ `cudart` DLL staging).
 - **Per-model custom args** — assign per-model or wildcard CLI flags, with multi-shard GGUF completeness checks before launch.
 - **VRAM, RAM & process monitor** — live GPU/host memory readout, process list, and one-click server stop.
-- **4 GiB host RAM working-set cap** — optional Win32 `SetProcessWorkingSetSizeEx` memory cap for `llama.cpp` processes.
+- **4 GiB host RAM working-set cap** — optional manual Win32 `SetProcessWorkingSetSizeEx` memory cap for managed `llama.cpp` processes (**Qwen4 + PLE only**; button is disabled otherwise).
 - **Hardware gate** — optional `min_compute_cap` check via `nvidia-smi` for architecture-specific builds.
 - **Native Windows GUI** — lightweight `eframe`/`wgpu` panel with zero browser or Electron overhead.
 
-## Quick Start
+## Quick Start (Prebuilt)
+
+### Prerequisites
+- Windows 10/11 (x64) with an NVIDIA GPU (CUDA) — **no Rust toolchain required**
+
+### Run
+1. Extract the prebuilt release archive (containing `rust-serve.exe` and `engines.toml`).
+2. Run `rust-serve.exe` and open **Engines → Install**:
+   - **Download latest**: pick an engine destination folder and a `cudart` folder (can be shared across engines). Stages CUDA runtime DLLs into the `cudart` folder and copies them next to the engine exe; fails before install if no matching `cudart64_<major>.dll` is available.
+   - **Use existing folder**: point directly to an already-extracted `llama.cpp` folder.
+3. Point any OpenAI-compatible client to:
+
+```text
+http://127.0.0.1:8090/v1
+```
+
+## Build from Source
 
 ### Prerequisites
 - Windows 10/11 (x64) with an NVIDIA GPU (CUDA)
 - [Rust toolchain](https://rustup.rs/) (MSVC target)
-- One or more local `llama.cpp` binaries (or update directly from the **Engines** drawer)
-
-### Build & Run
 
 ```powershell
 git clone https://github.com/MSA545/RUST-serve.git
 cd RUST-serve
 cargo run --release
-```
-
-Point any OpenAI-compatible client to:
-
-```text
-http://127.0.0.1:8090/v1
 ```
 
 ## Configuration (`engines.toml`)

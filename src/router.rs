@@ -573,13 +573,26 @@ pub fn engine_subtitle(
     (text, false)
 }
 
-fn is_qwen4_ngram_ple(path: &str) -> bool {
-    let file = std::path::Path::new(path);
-    let Some(name) = file.file_name().and_then(|name| name.to_str()) else {
+/// Name-only Qwen4 n-gram PLE check (no `is_file()`): basename starts with
+/// `qwen4-`, contains `ngram`, ends with `.gguf` (all case-insensitive).
+pub(crate) fn is_qwen4_ngram_ple(path: &str) -> bool {
+    let Some(name) = std::path::Path::new(path).file_name().and_then(|n| n.to_str()) else {
         return false;
     };
     let lower = name.to_ascii_lowercase();
-    file.is_file() && lower.starts_with("qwen4-") && lower.contains("ngram") && lower.ends_with(".gguf")
+    lower.starts_with("qwen4-") && lower.contains("ngram") && lower.ends_with(".gguf")
+}
+
+/// True iff `args` carries `--ple <path>` / `--ple=<path>` pointing at a
+/// Qwen4 n-gram PLE GGUF (name-based only, safe on the UI render path).
+pub(crate) fn args_have_qwen4_ngram_ple(args: &[String]) -> bool {
+    args.iter().enumerate().any(|(idx, arg)| {
+        if arg == "--ple" {
+            args.get(idx + 1).is_some_and(|ple| is_qwen4_ngram_ple(ple.as_str()))
+        } else {
+            arg.strip_prefix("--ple=").is_some_and(|ple| is_qwen4_ngram_ple(ple))
+        }
+    })
 }
 
 /// Return the first missing numbered GGUF shard, unless `--ple` supplies Qwen4's
@@ -611,12 +624,10 @@ pub fn missing_shards_with_ple(path: &str, args: &[String]) -> Option<String> {
         && args.iter().enumerate().any(|(idx, arg)| {
             if arg == "--ple" {
                 args.get(idx + 1)
-                    .map(|ple| is_qwen4_ngram_ple(ple.as_str()))
-                    .unwrap_or(false)
+                    .is_some_and(|ple| std::path::Path::new(ple).is_file() && is_qwen4_ngram_ple(ple))
             } else {
                 arg.strip_prefix("--ple=")
-                    .map(is_qwen4_ngram_ple)
-                    .unwrap_or(false)
+                    .is_some_and(|ple| std::path::Path::new(ple).is_file() && is_qwen4_ngram_ple(ple))
             }
         });
     for k in 1..=total {
@@ -1395,6 +1406,18 @@ use crate::update::{
         std::fs::write(dir.join("m-00002-of-00002.gguf"), b"x").unwrap();
         assert_eq!(missing_shards_with_ple(first.to_str().unwrap(), &[]), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn args_have_qwen4_ngram_ple_matches_ple_forms_only() {
+        let ple = "C:\\models\\Qwen4-35B-ngram-BF16.gguf".to_string();
+        assert!(args_have_qwen4_ngram_ple(&["--ple".to_string(), ple.clone()]));
+        assert!(args_have_qwen4_ngram_ple(&[format!("--ple={}", ple)]));
+        assert!(args_have_qwen4_ngram_ple(&["--ple=QWEN4-35B-NGRAM-BF16.GGUF".to_string()]));
+        assert!(!args_have_qwen4_ngram_ple(&["--ple".to_string(), "Qwen3-8B-ngram-BF16.gguf".to_string()]));
+        assert!(!args_have_qwen4_ngram_ple(&["--ple".to_string(), "Qwen4-35B-mmproj-BF16.gguf".to_string()]));
+        assert!(!args_have_qwen4_ngram_ple(&["--model".to_string(), ple]));
+        assert!(!args_have_qwen4_ngram_ple(&[]));
     }
 
     #[test]
