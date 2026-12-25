@@ -6,7 +6,8 @@
 # Runtime logs & local generated files
 logs/
 *.log
-engine_custom_args.json
+*.custom-args.json
+*.tmp-*
 
 # Archives & local installers
 *.zip
