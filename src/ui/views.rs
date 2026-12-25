@@ -1344,9 +1344,26 @@ impl crate::ServeApp {
                         .on_hover_text("Tambah scan root (picker)");
                     if add_btn.clicked() {
                         if let Some(p) = self.rt.block_on(rfd::AsyncFileDialog::new().pick_folder()) {
-                            self.scan_roots_extra.push(p.path().to_string_lossy().into_owned());
-                            self.scan_attempted = false;
-                            self.models_foot_flash = Some((format!("Root added: {}", p.path().display()), Instant::now()));
+                            let new_root = p.path().to_string_lossy().into_owned();
+                            let norm = |s: &str| s.trim_end_matches(|c| c == '\\' || c == '/').to_ascii_lowercase();
+                            let new_norm = norm(&new_root);
+                            let mut all_roots = self.state.cfg.scan_roots.clone();
+                            all_roots.extend(self.scan_roots_extra.iter().cloned());
+                            if all_roots.iter().any(|r| norm(r) == new_norm) {
+                                self.models_foot_flash = Some((format!("Root already exists: {}", p.path().display()), Instant::now()));
+                            } else {
+                                all_roots.push(new_root.clone());
+                                let val = toml::Value::Array(
+                                    all_roots.into_iter().map(toml::Value::String).collect(),
+                                );
+                                let flash = match crate::toml_edit::set_top_level_field(&self.state.cfg_path, "scan_roots", &val) {
+                                    Ok(()) => format!("Root saved: {}", p.path().display()),
+                                    Err(e) => format!("Root added (save failed: {e})"),
+                                };
+                                self.scan_roots_extra.push(new_root);
+                                self.scan_attempted = false;
+                                self.models_foot_flash = Some((flash, Instant::now()));
+                            }
                         }
                     }
                     let cur_lbl = if self.model_engine_filter == "all" {
