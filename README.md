@@ -44,6 +44,12 @@
 http://127.0.0.1:8090/v1
 ```
 
+4. *(Optional)* Verify the downloaded release archive against `SHA256SUMS.txt` (not required to run):
+
+```powershell
+Get-FileHash .\RUST-serve-vX.Y.Z-win-x64.zip -Algorithm SHA256
+```
+
 ## Build from Source
 
 ### Prerequisites
