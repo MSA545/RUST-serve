@@ -9,7 +9,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::Stream;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -60,6 +60,12 @@ pub struct AppState {
     /// Shared HTTP client: connect/idle-stream timeouts only, never a total
     /// timeout (long streaming chats are legitimate). Built once in http_client().
     pub http: reqwest::Client,
+    /// Recent prefill & decode throughput series (each capped at TPS_HISTORY_CAP).
+    pub tps_hist: std::sync::Mutex<TpsHistory>,
+    /// (model, engine) metadata for the most recent recorded TpsSample.
+    pub tps_last_meta: std::sync::Mutex<Option<(String, String)>>,
+    /// Live mid-generation telemetry polled from the active engine's `/slots`.
+    pub tps_live: std::sync::Mutex<LiveSlotState>,
 }
 
 /// Build the shared HTTP client. `read_timeout` bounds each read (including the
@@ -247,15 +253,511 @@ impl Drop for DrainGuard {
     }
 }
 
+pub const TPS_HISTORY_CAP: usize = 60;
+const TPS_TAIL_CAP: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TpsSample {
+    pub prefill: f32,
+    pub decode: f32,
+    pub prompt_n: u32,
+    pub cache_n: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrefillPoint {
+    pub tps: f32,
+    pub prompt_n: u32,
+}
+
+#[derive(Default)]
+pub struct TpsHistory {
+    pub prefill: VecDeque<PrefillPoint>,
+    pub decode: VecDeque<f32>,
+    pub last_prompt_n: u32,
+    pub last_cache_n: u32,
+}
+
+impl TpsHistory {
+    pub fn is_empty(&self) -> bool {
+        self.prefill.is_empty() && self.decode.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LivePhase {
+    #[default]
+    Idle,
+    Prefill,
+    Decode,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LiveSlotState {
+    pub phase: LivePhase,
+    pub prompt_n: u32,
+    pub cache_n: u32,
+    pub prompt_total: u32,
+    pub n_decoded: u32,
+}
+
+#[derive(serde::Deserialize)]
+struct SlotNextToken {
+    #[serde(default)]
+    n_decoded: u32,
+}
+
+#[derive(serde::Deserialize)]
+struct SlotInfo {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    id_task: i64,
+    #[serde(default)]
+    is_processing: bool,
+    #[serde(default)]
+    n_prompt_tokens: u32,
+    #[serde(default)]
+    n_prompt_tokens_processed: u32,
+    #[serde(default)]
+    n_prompt_tokens_cache: u32,
+    #[serde(default)]
+    next_token: Vec<SlotNextToken>,
+}
+
+struct SlotTrack {
+    task_id: i64,
+    active: bool,
+    pp_start: Instant,
+    pp_base_n: u32,
+    last_pp_n: u32,
+    last_dec_n: u32,
+    last_tg_tps: f32,
+    last_poll: Instant,
+    tg_win: VecDeque<(Instant, u32)>,
+}
+
+#[derive(Default)]
+struct SlotsTracker {
+    tracks: HashMap<i64, SlotTrack>,
+}
+
+impl SlotsTracker {
+    fn reset(&mut self) {
+        self.tracks.clear();
+    }
+
+    fn update(&mut self, slots: &[SlotInfo], now: Instant) -> (LiveSlotState, Option<TpsSample>) {
+        if slots.is_empty() {
+            self.tracks.clear();
+            return (LiveSlotState::default(), None);
+        }
+        let seen: HashSet<i64> = slots.iter().map(|s| s.id).collect();
+        self.tracks.retain(|id, _| seen.contains(id));
+
+        let mut any_active = false;
+        let mut any_decoding = false;
+        let mut pp_progressed = false;
+        let mut tg_progressed = false;
+        let mut sum_pp_tps = 0.0_f32;
+        let mut sum_tg_tps = 0.0_f32;
+        let mut sum_prompt_n = 0_u32;
+        let mut sum_cache_n = 0_u32;
+        let mut sum_prompt_total = 0_u32;
+        let mut sum_decoded = 0_u32;
+
+        for slot in slots {
+            let n_dec = slot.next_token.first().map(|t| t.n_decoded).unwrap_or(0);
+            let track = self.tracks.entry(slot.id).or_insert_with(|| SlotTrack {
+                task_id: slot.id_task,
+                active: false,
+                pp_start: now,
+                pp_base_n: slot.n_prompt_tokens_processed,
+                last_pp_n: slot.n_prompt_tokens_processed,
+                last_dec_n: n_dec,
+                last_tg_tps: 0.0,
+                last_poll: now,
+                tg_win: VecDeque::with_capacity(8),
+            });
+
+            if !slot.is_processing {
+                track.active = false;
+                track.last_poll = now;
+                track.tg_win.clear();
+                continue;
+            }
+
+            any_active = true;
+            if n_dec > 0 {
+                any_decoding = true;
+            }
+
+            if !track.active || track.task_id != slot.id_task {
+                let gap = now.saturating_duration_since(track.last_poll);
+                let pp_start = if !track.active && gap <= Duration::from_secs(2) {
+                    track.last_poll + gap / 2
+                } else {
+                    now
+                };
+                track.task_id = slot.id_task;
+                track.active = true;
+                track.pp_start = pp_start;
+                track.pp_base_n = slot.n_prompt_tokens_processed;
+                track.last_pp_n = slot.n_prompt_tokens_processed;
+                track.last_dec_n = n_dec;
+                track.last_tg_tps = 0.0;
+                track.tg_win.clear();
+                if n_dec > 0 {
+                    track.tg_win.push_back((now, n_dec));
+                }
+            } else {
+                if slot.n_prompt_tokens_processed > track.last_pp_n {
+                    let delta = slot.n_prompt_tokens_processed.saturating_sub(track.pp_base_n);
+                    let dt = now.saturating_duration_since(track.pp_start).as_secs_f32();
+                    if delta > 0 && dt >= 0.05 {
+                        let r = delta as f32 / dt;
+                        if r.is_finite() && r > 0.0 {
+                            pp_progressed = true;
+                            sum_pp_tps += r;
+                        }
+                    }
+                    track.last_pp_n = slot.n_prompt_tokens_processed;
+                }
+                if n_dec > track.last_dec_n {
+                    if track.tg_win.is_empty() && track.last_dec_n == 0 {
+                        track.tg_win.push_back((track.last_poll, 0));
+                    }
+                    track.tg_win.push_back((now, n_dec));
+                    while track.tg_win.len() > 2
+                        && now.saturating_duration_since(track.tg_win[1].0) >= Duration::from_secs(1)
+                    {
+                        track.tg_win.pop_front();
+                    }
+                    if let (Some(&(t0, n0)), Some(&(t1, n1))) =
+                        (track.tg_win.front(), track.tg_win.back())
+                    {
+                        let dt = t1.saturating_duration_since(t0).as_secs_f32();
+                        let dn = n1.saturating_sub(n0);
+                        if dn > 0 && dt >= 0.05 {
+                            let r = dn as f32 / dt;
+                            if r.is_finite() && r > 0.0 {
+                                track.last_tg_tps = r;
+                                tg_progressed = true;
+                            }
+                        }
+                    }
+                    track.last_dec_n = n_dec;
+                }
+            }
+            track.last_poll = now;
+
+            if n_dec > 0 && track.last_tg_tps > 0.0 {
+                sum_tg_tps += track.last_tg_tps;
+            }
+            sum_prompt_n = sum_prompt_n.saturating_add(slot.n_prompt_tokens_processed);
+            sum_cache_n = sum_cache_n.saturating_add(slot.n_prompt_tokens_cache);
+            let pt_sum = slot
+                .n_prompt_tokens_processed
+                .saturating_add(slot.n_prompt_tokens_cache);
+            let pt_total = if n_dec == 0 {
+                slot.n_prompt_tokens.max(pt_sum)
+            } else {
+                pt_sum
+            };
+            sum_prompt_total = sum_prompt_total.saturating_add(pt_total);
+            sum_decoded = sum_decoded.saturating_add(n_dec);
+        }
+
+        let phase = if !any_active {
+            LivePhase::Idle
+        } else if any_decoding {
+            LivePhase::Decode
+        } else {
+            LivePhase::Prefill
+        };
+        let live = LiveSlotState {
+            phase,
+            prompt_n: sum_prompt_n,
+            cache_n: sum_cache_n,
+            prompt_total: sum_prompt_total,
+            n_decoded: sum_decoded,
+        };
+        let prefill = if pp_progressed { sum_pp_tps } else { 0.0 };
+        let decode = if tg_progressed { sum_tg_tps } else { 0.0 };
+        let sample = if prefill > 0.0 || decode > 0.0 {
+            Some(TpsSample {
+                prefill,
+                decode,
+                prompt_n: sum_prompt_n,
+                cache_n: sum_cache_n,
+            })
+        } else {
+            None
+        };
+        (live, sample)
+    }
+}
+
+async fn active_slots_target(state: &AppState) -> Option<(u16, String, String)> {
+    let active = crate::locks::lock_recover(&state.active_model).clone();
+    if let Some((model, eng_name)) = active {
+        if let Some(eng) = state.cfg.engines.iter().find(|e| e.name == eng_name) {
+            if state.mgr.is_running(&eng.name).await {
+                return Some((eng.port, model, eng.name.clone()));
+            }
+        }
+    }
+    for eng in &state.cfg.engines {
+        if state.mgr.is_running(&eng.name).await {
+            let model = crate::locks::lock_recover(&state.last_served)
+                .get(&eng.name)
+                .cloned()
+                .unwrap_or_default();
+            return Some((eng.port, model, eng.name.clone()));
+        }
+    }
+    None
+}
+
+/// Poll the active llama.cpp engine's `/slots` endpoint for live mid-generation TPS.
+pub async fn run_slots_poller(
+    state: Shared,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut tracker = SlotsTracker::default();
+    let mut last_target: Option<(u16, String)> = None;
+
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        let mut delay = Duration::from_millis(500);
+
+        if let Some((port, model, eng_name)) = active_slots_target(&state).await {
+            let key = (port, model.clone());
+            if last_target.as_ref() != Some(&key) {
+                tracker.reset();
+                *crate::locks::lock_recover(&state.tps_live) = LiveSlotState::default();
+                last_target = Some(key);
+            }
+
+            let url = format!("http://127.0.0.1:{port}/slots");
+            let mut req = state.http.get(&url).timeout(Duration::from_millis(400));
+            if !model.is_empty() {
+                req = req.query(&[("model", model.as_str())]);
+            }
+
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(slots) = resp.json::<Vec<SlotInfo>>().await {
+                        let (live, sample) = tracker.update(&slots, Instant::now());
+                        *crate::locks::lock_recover(&state.tps_live) = live;
+                        if let Some(s) = sample {
+                            let meta_model = if model.is_empty() {
+                                eng_name.clone()
+                            } else {
+                                model
+                            };
+                            record_tps(&state, s, meta_model, eng_name);
+                        }
+                        delay = if live.phase != LivePhase::Idle
+                            || state.in_flight.load(Ordering::Relaxed) > 0
+                        {
+                            Duration::from_millis(250)
+                        } else {
+                            Duration::from_millis(400)
+                        };
+                    }
+                }
+                _ => {
+                    tracker.reset();
+                    *crate::locks::lock_recover(&state.tps_live) = LiveSlotState::default();
+                }
+            }
+        } else if last_target.is_some() {
+            tracker.reset();
+            *crate::locks::lock_recover(&state.tps_live) = LiveSlotState::default();
+            last_target = None;
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Timings {
+    #[serde(default)]
+    prompt_per_second: Option<f32>,
+    #[serde(default)]
+    predicted_per_second: Option<f32>,
+    #[serde(default)]
+    prompt_n: Option<u32>,
+    #[serde(default)]
+    cache_n: Option<u32>,
+}
+
+fn append_tail(tail: &mut Vec<u8>, chunk: &[u8]) {
+    if chunk.len() >= TPS_TAIL_CAP {
+        tail.clear();
+        tail.extend_from_slice(&chunk[chunk.len() - TPS_TAIL_CAP..]);
+        return;
+    }
+    let overflow = (tail.len() + chunk.len()).saturating_sub(TPS_TAIL_CAP);
+    if overflow > 0 {
+        tail.drain(..overflow);
+    }
+    tail.extend_from_slice(chunk);
+}
+
+fn extract_json_object(slice: &[u8]) -> Option<&[u8]> {
+    let mut i = 0;
+    while i < slice.len() && slice[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if slice.get(i) != Some(&b':') {
+        return None;
+    }
+    i += 1;
+    while i < slice.len() && slice[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if slice.get(i) != Some(&b'{') {
+        return None;
+    }
+    let start = i;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < slice.len() {
+        let b = slice[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&slice[start..=i]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_timings_sample(tail: &[u8]) -> Option<TpsSample> {
+    const NEEDLE: &[u8] = b"\"timings\"";
+    let mut end = tail.len();
+    while end >= NEEDLE.len() {
+        let Some(pos) = tail[..end]
+            .windows(NEEDLE.len())
+            .rposition(|w| w == NEEDLE)
+        else {
+            break;
+        };
+        if let Some(obj) = extract_json_object(&tail[pos + NEEDLE.len()..]) {
+            if let Ok(t) = serde_json::from_slice::<Timings>(obj) {
+                let sanitize = |v: Option<f32>| v.filter(|x| x.is_finite() && *x > 0.0).unwrap_or(0.0);
+                let prompt_n = t.prompt_n.unwrap_or(0);
+                let cache_n = t.cache_n.unwrap_or(0);
+                let prefill = if prompt_n > 0 { sanitize(t.prompt_per_second) } else { 0.0 };
+                let decode = sanitize(t.predicted_per_second);
+                if prefill > 0.0 || decode > 0.0 {
+                    return Some(TpsSample { prefill, decode, prompt_n, cache_n });
+                }
+            }
+        }
+        end = pos;
+    }
+    None
+}
+
+fn record_tps(state: &AppState, sample: TpsSample, model: String, engine: String) {
+    let mut hist = crate::locks::lock_recover(&state.tps_hist);
+    if sample.prefill.is_finite() && sample.prefill > 0.0 {
+        hist.prefill.push_back(PrefillPoint {
+            tps: sample.prefill,
+            prompt_n: sample.prompt_n,
+        });
+        while hist.prefill.len() > TPS_HISTORY_CAP {
+            hist.prefill.pop_front();
+        }
+    }
+    if sample.decode.is_finite() && sample.decode > 0.0 {
+        hist.decode.push_back(sample.decode);
+        while hist.decode.len() > TPS_HISTORY_CAP {
+            hist.decode.pop_front();
+        }
+    }
+    if sample.prompt_n > 0 || sample.cache_n > 0 {
+        hist.last_prompt_n = sample.prompt_n;
+        hist.last_cache_n = sample.cache_n;
+    }
+    drop(hist);
+    *crate::locks::lock_recover(&state.tps_last_meta) = Some((model, engine));
+}
+
 /// Stream wrapper: pegang FlightGuard sampai stream EOF / client disconnect.
+/// Observasional murni: buffer tail 4 KiB untuk parse `timings` di EOF tanpa mutasi request/response.
 struct GuardedStream<S> {
     inner: Pin<Box<S>>,
-    _guard: FlightGuard,
+    guard: FlightGuard,
+    tail: Vec<u8>,
+    capture: bool,
+    errored: bool,
+    recorded: bool,
+    model: String,
+    engine: String,
 }
-impl<S: Stream + Send + 'static> Stream for GuardedStream<S> {
-    type Item = S::Item;
+impl<S, B, E> Stream for GuardedStream<S>
+where
+    S: Stream<Item = Result<B, E>> + Send + 'static,
+    B: AsRef<[u8]>,
+{
+    type Item = Result<B, E>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.inner.as_mut().poll_next(cx)
+        let poll = self.inner.as_mut().poll_next(cx);
+        match &poll {
+            Poll::Ready(Some(Ok(chunk))) => {
+                if self.capture && !self.errored {
+                    append_tail(&mut self.tail, chunk.as_ref());
+                }
+            }
+            Poll::Ready(Some(Err(_))) => {
+                self.errored = true;
+                self.tail.clear();
+            }
+            Poll::Ready(None) => {
+                if self.capture && !self.errored && !self.recorded {
+                    self.recorded = true;
+                    if let Some(sample) = extract_timings_sample(&self.tail) {
+                        let model = std::mem::take(&mut self.model);
+                        let engine = std::mem::take(&mut self.engine);
+                        record_tps(&self.guard.0, sample, model, engine);
+                    }
+                }
+            }
+            Poll::Pending => {}
+        }
+        poll
     }
 }
 
@@ -874,10 +1376,16 @@ async fn chat(State(s): State<Shared>, body: Json<Value>) -> Response {
         guard = FlightGuard::acquire(s.clone());
     }
 
-    forward(&s, &cfg, body, guard).await
+    forward(&s, &cfg, model.to_string(), body, guard).await
 }
 
-async fn forward(state: &Shared, cfg: &crate::config::EngineCfg, body: Json<Value>, guard: FlightGuard) -> Response {
+async fn forward(
+    state: &Shared,
+    cfg: &crate::config::EngineCfg,
+    model: String,
+    body: Json<Value>,
+    guard: FlightGuard,
+) -> Response {
     let url = format!("http://127.0.0.1:{}/v1/chat/completions", cfg.port);
     match state.http.post(&url).json(&body.0).send().await {
         Ok(r) => {
@@ -888,7 +1396,13 @@ async fn forward(state: &Shared, cfg: &crate::config::EngineCfg, body: Json<Valu
             }
             let stream = GuardedStream {
                 inner: Box::pin(r.bytes_stream()),
-                _guard: guard,
+                guard,
+                tail: Vec::new(),
+                capture: status.is_success(),
+                errored: false,
+                recorded: false,
+                model,
+                engine: cfg.name.clone(),
             };
             builder
                 .body(Body::from_stream(stream))
@@ -1046,6 +1560,9 @@ use crate::update::{
             active_model: std::sync::Mutex::new(None),
             preferred: Default::default(),
             last_served: Default::default(),
+            tps_hist: Default::default(),
+            tps_last_meta: Default::default(),
+            tps_live: Default::default(),
             http: http_client(),
         }
     }
@@ -1246,6 +1763,9 @@ use crate::update::{
             active_model: std::sync::Mutex::new(None),
             preferred: Default::default(),
             last_served: Default::default(),
+            tps_hist: Default::default(),
+            tps_last_meta: Default::default(),
+            tps_live: Default::default(),
             http: http_client(),
         });
         let resp = chat(
@@ -1296,6 +1816,9 @@ use crate::update::{
             active_model: std::sync::Mutex::new(None),
             preferred: Default::default(),
             last_served: Default::default(),
+            tps_hist: Default::default(),
+            tps_last_meta: Default::default(),
+            tps_live: Default::default(),
             http: http_client(),
         };
         state.register_models([
@@ -1658,6 +2181,9 @@ use crate::update::{
             active_model: std::sync::Mutex::new(None),
             preferred: Default::default(),
             last_served: Default::default(),
+            tps_hist: Default::default(),
+            tps_last_meta: Default::default(),
+            tps_live: Default::default(),
             http: http_client(),
         });
 
@@ -1775,6 +2301,9 @@ use crate::update::{
             active_model: std::sync::Mutex::new(None),
             preferred: Default::default(),
             last_served: Default::default(),
+            tps_hist: Default::default(),
+            tps_last_meta: Default::default(),
+            tps_live: Default::default(),
             http: http_client(),
         })
     }
@@ -1890,5 +2419,300 @@ use crate::update::{
             .expect_err("empty --model sentinel must be rejected before spawn");
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
         assert!(err.1.contains("has empty --model value"));
+    }
+
+    #[test]
+    fn extract_timings_cold_json() {
+        let raw = br#"{"choices":[],"timings":{"cache_n":0,"prompt_n":158,"prompt_ms":138.567,"prompt_per_second":1140.24,"predicted_n":4,"predicted_per_second":92.16}}"#;
+        let s = extract_timings_sample(raw).expect("sample expected");
+        assert_eq!(s.prompt_n, 158);
+        assert_eq!(s.cache_n, 0);
+        assert!((s.prefill - 1140.24).abs() < 0.01);
+        assert!((s.decode - 92.16).abs() < 0.01);
+    }
+
+    #[test]
+    fn extract_timings_sse_final_chunk_before_done() {
+        let raw = b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":158},\"timings\":{\"cache_n\":153,\"prompt_n\":5,\"prompt_per_second\":81.9,\"predicted_per_second\":95.84}}\n\ndata: [DONE]\n\n";
+        let s = extract_timings_sample(raw).expect("sample expected");
+        assert_eq!(s.prompt_n, 5);
+        assert_eq!(s.cache_n, 153);
+        assert!((s.prefill - 81.9).abs() < 0.01);
+        assert!((s.decode - 95.84).abs() < 0.01);
+    }
+
+    #[test]
+    fn extract_timings_full_cache_hit_keeps_decode() {
+        let raw = br#"{"timings":{"cache_n":158,"prompt_n":0,"prompt_per_second":null,"predicted_per_second":97.07}}"#;
+        let s = extract_timings_sample(raw).expect("decode-only cache hit expected");
+        assert_eq!(s.prefill, 0.0);
+        assert!((s.decode - 97.07).abs() < 0.01);
+        assert_eq!(s.prompt_n, 0);
+        assert_eq!(s.cache_n, 158);
+    }
+
+    #[test]
+    fn extract_timings_reverse_scan_ignores_prose_match() {
+        let raw = br#"{"choices":[{"delta":{"content":"example \"timings\": {\"prompt_per_second\": 9999}"}}],"timings":{"prompt_n":10,"cache_n":0,"prompt_per_second":500.0,"predicted_per_second":50.0}}"#;
+        let s = extract_timings_sample(raw).expect("trailing timings expected");
+        assert!((s.prefill - 500.0).abs() < 0.01);
+        assert!((s.decode - 50.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn extract_timings_after_rolling_tail_truncation() {
+        let mut tail = Vec::new();
+        let prefix = vec![b'x'; TPS_TAIL_CAP + 200];
+        append_tail(&mut tail, &prefix);
+        let suffix = br#"{"timings":{"prompt_n":12,"cache_n":4,"prompt_per_second":300.5,"predicted_per_second":42.25}}"#;
+        append_tail(&mut tail, suffix);
+        assert_eq!(tail.len(), TPS_TAIL_CAP);
+        let s = extract_timings_sample(&tail).expect("trailing timings after truncation");
+        assert!((s.prefill - 300.5).abs() < 0.01);
+        assert!((s.decode - 42.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn record_tps_caps_history_at_limit() {
+        let state = test_state(
+            Config {
+                router: crate::config::RouterCfg { port: 8090, auto_swap: false, swap: Default::default() },
+                engines: vec![],
+                scan_roots: vec![],
+            },
+            HashSet::new(),
+        );
+        for i in 0..(TPS_HISTORY_CAP + 15) {
+            record_tps(
+                &state,
+                TpsSample { prefill: i as f32 + 1.0, decode: 10.0, prompt_n: 1, cache_n: 0 },
+                "m".into(),
+                "llama-official".into(),
+            );
+        }
+        let hist = crate::locks::lock_recover(&state.tps_hist);
+        assert_eq!(hist.prefill.len(), TPS_HISTORY_CAP);
+        assert_eq!(hist.decode.len(), TPS_HISTORY_CAP);
+        assert_eq!(hist.prefill.front().unwrap().tps, 16.0);
+        assert_eq!(hist.prefill.back().unwrap().tps, (TPS_HISTORY_CAP + 15) as f32);
+        let meta = crate::locks::lock_recover(&state.tps_last_meta);
+        assert_eq!(
+            meta.as_ref().map(|(m, e)| (m.as_str(), e.as_str())),
+            Some(("m", "llama-official"))
+        );
+    }
+
+    #[tokio::test]
+    async fn guarded_stream_records_clean_eof_and_skips_errors_non2xx_and_early_drop() {
+        use futures::StreamExt;
+        let make_state = || {
+            Arc::new(test_state(
+                Config {
+                    router: crate::config::RouterCfg { port: 8090, auto_swap: false, swap: Default::default() },
+                    engines: vec![],
+                    scan_roots: vec![],
+                },
+                HashSet::new(),
+            ))
+        };
+        let payload = b"data: {\"timings\":{\"prompt_n\":10,\"cache_n\":2,\"prompt_per_second\":200.0,\"predicted_per_second\":40.0}}\n\ndata: [DONE]\n\n";
+
+        // 1. Clean 2xx EOF records sample and preserves exact bytes.
+        let st = make_state();
+        let mut s = GuardedStream {
+            inner: Box::pin(futures::stream::iter(vec![Ok::<_, &str>(payload.as_slice())])),
+            guard: FlightGuard::acquire(Arc::clone(&st)),
+            tail: Vec::new(),
+            capture: true,
+            errored: false,
+            recorded: false,
+            model: "m1".into(),
+            engine: "llama-official".into(),
+        };
+        let mut got = Vec::new();
+        while let Some(item) = s.next().await {
+            got.extend_from_slice(item.unwrap());
+        }
+        assert_eq!(got.as_slice(), payload.as_slice());
+        {
+            let h = crate::locks::lock_recover(&st.tps_hist);
+            assert_eq!(h.prefill.len(), 1);
+            assert_eq!(h.decode.len(), 1);
+        }
+        assert_eq!(
+            crate::locks::lock_recover(&st.tps_last_meta).as_ref(),
+            Some(&("m1".into(), "llama-official".into()))
+        );
+
+        // 2. Stream yielding Err then None records nothing.
+        let st = make_state();
+        let mut s = GuardedStream {
+            inner: Box::pin(futures::stream::iter(vec![
+                Ok::<_, &str>(payload.as_slice()),
+                Err("boom"),
+            ])),
+            guard: FlightGuard::acquire(Arc::clone(&st)),
+            tail: Vec::new(),
+            capture: true,
+            errored: false,
+            recorded: false,
+            model: "m1".into(),
+            engine: "llama-official".into(),
+        };
+        while let Some(_) = s.next().await {}
+        assert!(crate::locks::lock_recover(&st.tps_hist).is_empty());
+
+        // 3. Non-2xx (capture: false) records nothing.
+        let st = make_state();
+        let mut s = GuardedStream {
+            inner: Box::pin(futures::stream::iter(vec![Ok::<_, &str>(payload.as_slice())])),
+            guard: FlightGuard::acquire(Arc::clone(&st)),
+            tail: Vec::new(),
+            capture: false,
+            errored: false,
+            recorded: false,
+            model: "m1".into(),
+            engine: "llama-official".into(),
+        };
+        while let Some(_) = s.next().await {}
+        assert!(crate::locks::lock_recover(&st.tps_hist).is_empty());
+
+        // 4. Early drop before EOF records nothing.
+        let st = make_state();
+        let mut s = GuardedStream {
+            inner: Box::pin(futures::stream::iter(vec![Ok::<_, &str>(payload.as_slice())])),
+            guard: FlightGuard::acquire(Arc::clone(&st)),
+            tail: Vec::new(),
+            capture: true,
+            errored: false,
+            recorded: false,
+            model: "m1".into(),
+            engine: "llama-official".into(),
+        };
+        assert!(s.next().await.is_some());
+        drop(s);
+        assert!(crate::locks::lock_recover(&st.tps_hist).is_empty());
+    }
+
+    #[test]
+    fn slots_tracker_measures_live_prefill_and_decode_and_resets_idle() {
+        let mut tr = SlotsTracker::default();
+        let t0 = Instant::now();
+        let slot = |proc: bool, task: i64, pt: u32, pt_proc: u32, cache: u32, dec: u32| SlotInfo {
+            id: 0,
+            id_task: task,
+            is_processing: proc,
+            n_prompt_tokens: pt,
+            n_prompt_tokens_processed: pt_proc,
+            n_prompt_tokens_cache: cache,
+            next_token: vec![SlotNextToken { n_decoded: dec }],
+        };
+
+        // 1. Idle baseline sets last_poll for midpoint prefill start estimate.
+        let (live, smp) = tr.update(&[slot(false, 1, 0, 0, 0, 0)], t0);
+        assert_eq!(live.phase, LivePhase::Idle);
+        assert!(smp.is_none());
+
+        // 2. Task 2 starts prefill (batch 1 in flight: processed still 0).
+        let t1 = t0 + Duration::from_millis(300);
+        let (live, smp) = tr.update(&[slot(true, 2, 4096, 0, 128, 0)], t1);
+        assert_eq!(live.phase, LivePhase::Prefill);
+        assert_eq!(live.prompt_total, 4096);
+        assert!(smp.is_none());
+
+        // 3. Batch 1 completes: 3840 tokens processed; midpoint start = t0 + 150ms -> dt = 1.45s.
+        let t2 = t0 + Duration::from_millis(1600);
+        let (live, smp) = tr.update(&[slot(true, 2, 5000, 3840, 128, 0)], t2);
+        assert_eq!(live.phase, LivePhase::Prefill);
+        let s = smp.expect("prefill batch should emit live sample");
+        assert!((s.prefill - (3840.0 / 1.45)).abs() < 1.0, "got {}", s.prefill);
+        assert_eq!(s.decode, 0.0);
+
+        // 4. Decode starts: 30 tokens decoded over 250ms -> 120 t/s.
+        let t3 = t2 + Duration::from_millis(250);
+        let (live, smp) = tr.update(&[slot(true, 2, 5030, 4872, 128, 30)], t3);
+        assert_eq!(live.phase, LivePhase::Decode);
+        assert_eq!(live.n_decoded, 30);
+        assert_eq!(live.prompt_total, 5000);
+        let s = smp.expect("decode should emit live sample");
+        assert!((s.decode - 120.0).abs() < 0.5, "got {}", s.decode);
+        assert!(s.prefill > 0.0);
+
+        // 5. Decode continues: 60 tokens total after +250ms -> 60 / 0.5s = 120 t/s;
+        //    prefill did NOT advance so s.prefill must be 0.0 (doesn't repeat into prefill series).
+        let t4 = t3 + Duration::from_millis(250);
+        let (_, smp) = tr.update(&[slot(true, 2, 5060, 4872, 128, 60)], t4);
+        let s = smp.expect("decode tick 2 should emit live sample");
+        assert!((s.decode - 120.0).abs() < 0.5, "got {}", s.decode);
+        assert_eq!(s.prefill, 0.0);
+        // 6. Stall (no new tokens) emits no duplicate sample.
+        let t5 = t4 + Duration::from_millis(250);
+        let (live, smp) = tr.update(&[slot(true, 2, 5060, 4872, 128, 60)], t5);
+        assert_eq!(live.phase, LivePhase::Decode);
+        assert!(smp.is_none());
+
+        // 7. Returns to idle without emitting a zero sample.
+        let t6 = t5 + Duration::from_millis(250);
+        let (live, smp) = tr.update(&[slot(false, 2, 5060, 0, 0, 0)], t6);
+        assert_eq!(live.phase, LivePhase::Idle);
+        assert!(smp.is_none());
+    }
+
+    #[test]
+    fn slots_tracker_mid_prefill_join_has_no_spike() {
+        let mut tr = SlotsTracker::default();
+        let t0 = Instant::now();
+        let mk = |pt_proc: u32| SlotInfo {
+            id: 0,
+            id_task: 9,
+            is_processing: true,
+            n_prompt_tokens: 20000,
+            n_prompt_tokens_processed: pt_proc,
+            n_prompt_tokens_cache: 0,
+            next_token: vec![SlotNextToken { n_decoded: 0 }],
+        };
+        // First seen already at 8192 tokens processed -> base = 8192, no spike sample yet.
+        let (_, smp) = tr.update(&[mk(8192)], t0);
+        assert!(smp.is_none());
+        // 1s later reaches 10192 (+2000) -> rate is 2000 t/s, NOT 10192 t/s.
+        let (_, smp) = tr.update(&[mk(10192)], t0 + Duration::from_secs(1));
+        let s = smp.expect("expected delta prefill sample");
+        assert!((s.prefill - 2000.0).abs() < 1.0, "got {}", s.prefill);
+    }
+
+    #[test]
+    fn record_tps_decouples_prefill_and_decode_series() {
+        let state = test_state(
+            Config {
+                router: crate::config::RouterCfg { port: 8090, auto_swap: false, swap: Default::default() },
+                engines: vec![],
+                scan_roots: vec![],
+            },
+            HashSet::new(),
+        );
+        // Prefill-only tick must not push 0 into decode.
+        record_tps(
+            &state,
+            TpsSample { prefill: 1800.0, decode: 0.0, prompt_n: 4096, cache_n: 100 },
+            "m".into(),
+            "llama-official".into(),
+        );
+        // Decode-only ticks (e.g. fast/cached prefill or ongoing decode) must not push 0 into prefill.
+        for d in [120.0, 130.0, 125.0] {
+            record_tps(
+                &state,
+                TpsSample { prefill: 0.0, decode: d, prompt_n: 4096, cache_n: 100 },
+                "m".into(),
+                "llama-official".into(),
+            );
+        }
+        let h = crate::locks::lock_recover(&state.tps_hist);
+        assert_eq!(h.prefill.len(), 1);
+        assert_eq!(h.prefill[0].tps, 1800.0);
+        assert_eq!(h.decode.len(), 3);
+        assert_eq!(h.decode[0], 120.0);
+        assert_eq!(h.decode[2], 125.0);
+        assert_eq!(h.last_prompt_n, 4096);
+        assert_eq!(h.last_cache_n, 100);
     }
 }

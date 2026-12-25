@@ -539,7 +539,19 @@ impl eframe::App for ServeApp {
             });
         });
 
-        ctx.request_repaint_after(Duration::from_secs(1));
+        let repaint_interval = if self.view == View::Processes {
+            let live_active = locks::lock_recover(&self.state.tps_live).phase
+                != router::LivePhase::Idle
+                || self.state.in_flight.load(Ordering::Relaxed) > 0;
+            if live_active {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_millis(400)
+            }
+        } else {
+            Duration::from_secs(1)
+        };
+        ctx.request_repaint_after(repaint_interval);
     }
 
     fn on_exit(&mut self) {
@@ -646,6 +658,93 @@ fn paint_area_series(p: &egui::Painter, pts: &[Pos2], baseline_y: f32, col: Colo
         let is_last = start + idx + 1 == pts.len();
         let r = if is_last { 3.2 } else { 2.3 };
         p.circle(pt, r, col, Stroke::new(1.2_f32, card()));
+    }
+}
+
+fn nice_tps_ceil(max_val: f32) -> f32 {
+    if !max_val.is_finite() || max_val <= 0.0 {
+        return 10.0;
+    }
+    let mag = 10f32.powf(max_val.log10().floor());
+    let norm = max_val / mag;
+    let step = if norm <= 1.0 {
+        1.0
+    } else if norm <= 2.0 {
+        2.0
+    } else if norm <= 5.0 {
+        5.0
+    } else {
+        10.0
+    };
+    (mag * step).max(10.0)
+}
+
+fn format_tps_axis(v: f32) -> String {
+    if !v.is_finite() {
+        return "—".to_string();
+    }
+    if v >= 1000.0 {
+        let k = v / 1000.0;
+        if k.fract().abs() < f32::EPSILON {
+            format!("{:.0}k", k)
+        } else {
+            format!("{:.1}k", k)
+        }
+    } else {
+        format!("{:.0}", v)
+    }
+}
+
+pub(crate) fn paint_tps_panel(ui: &mut egui::Ui, values: &[f32], col: Color32, show_x_axis: bool) {
+    let w = ui.available_width().max(220.0);
+    let h = if show_x_axis { 76.0 } else { 62.0 };
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let p = ui.painter();
+
+    let x0 = rect.left() + 36.0;
+    let x1 = rect.right() - 4.0;
+    let y0 = rect.top() + 6.0;
+    let y1 = rect.bottom() - if show_x_axis { 18.0 } else { 6.0 };
+    let plot_h = (y1 - y0).max(1.0);
+    let plot_w = (x1 - x0).max(1.0);
+    let max_v = nice_tps_ceil(values.iter().copied().fold(0.0_f32, f32::max));
+
+    for v in [max_v, max_v * 0.5, 0.0] {
+        let y = y1 - plot_h * (v / max_v);
+        p.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], Stroke::new(1.0_f32, BORDER));
+        p.text(
+            Pos2::new(x0 - 4.0, y),
+            egui::Align2::RIGHT_CENTER,
+            format_tps_axis(v),
+            FontId::monospace(10.0),
+            FG,
+        );
+    }
+
+    match values.len() {
+        0 => {}
+        1 => {
+            let pt = Pos2::new(x1, y1 - plot_h * (values[0].clamp(0.0, max_v) / max_v));
+            p.circle(pt, 3.2, col, Stroke::new(1.2_f32, card()));
+        }
+        n => {
+            let pts: Vec<Pos2> = values
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| {
+                    let fx = i as f32 / (n - 1) as f32;
+                    let fy = v.clamp(0.0, max_v) / max_v;
+                    Pos2::new(x0 + plot_w * fx, y1 - plot_h * fy)
+                })
+                .collect();
+            paint_area_series(p, &pts, y1, col, 60);
+        }
+    }
+
+    if show_x_axis {
+        let axis_y = rect.bottom() - 7.0;
+        p.text(Pos2::new(x0, axis_y), egui::Align2::LEFT_CENTER, "#1", FontId::monospace(10.0), FG);
+        p.text(Pos2::new(x1, axis_y), egui::Align2::RIGHT_CENTER, "Now", FontId::monospace(10.0), FG);
     }
 }
 
@@ -1099,21 +1198,26 @@ fn main() -> anyhow::Result<()> {
         preferred: std::sync::Mutex::new(HashMap::new()),
         last_served: std::sync::Mutex::new(HashMap::new()),
         custom_args: std::sync::RwLock::new(loaded_custom_args),
+        tps_hist: std::sync::Mutex::new(router::TpsHistory::default()),
+        tps_last_meta: std::sync::Mutex::new(None),
+        tps_live: std::sync::Mutex::new(router::LiveSlotState::default()),
     });
     let app = router::router(Arc::clone(&state));
     let addr = format!("127.0.0.1:{}", state.cfg.router.port);
 
     let rt = tokio::runtime::Runtime::new()?;
     let listener = rt.block_on(tokio::net::TcpListener::bind(&addr))?;
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let poller_rx = shutdown_tx.subscribe();
     let mut server = rt.spawn(async move {
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
+                let _ = shutdown_rx.changed().await;
             })
             .await?;
         Ok::<_, anyhow::Error>(())
     });
+    let mut slots_poller = rt.spawn(router::run_slots_poller(Arc::clone(&state), poller_rx));
 
     let gui_state = Arc::clone(&state);
     let rt_handle = rt.handle().clone();
@@ -1177,11 +1281,15 @@ fn main() -> anyhow::Result<()> {
     )
     .map_err(|e| anyhow::anyhow!("eframe: {}", e))?;
 
-    let _ = shutdown_tx.send(());
+    let _ = shutdown_tx.send(true);
     rt.block_on(async {
         if tokio::time::timeout(Duration::from_secs(3), &mut server).await.is_err() {
             server.abort();
             let _ = server.await;
+        }
+        if tokio::time::timeout(Duration::from_secs(1), &mut slots_poller).await.is_err() {
+            slots_poller.abort();
+            let _ = slots_poller.await;
         }
     });
     rt.block_on(state.mgr.stop_all());
@@ -1213,6 +1321,29 @@ use crate::scan::{build_scanned_catalog, scan_discovered, DiscModel};
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(p, vec![0u8; len]).unwrap();
+    }
+
+    #[test]
+    fn nice_tps_ceil_uses_1_2_5_steps_with_floor() {
+        assert_eq!(nice_tps_ceil(0.0), 10.0);
+        assert_eq!(nice_tps_ceil(-5.0), 10.0);
+        assert_eq!(nice_tps_ceil(f32::NAN), 10.0);
+        assert_eq!(nice_tps_ceil(f32::INFINITY), 10.0);
+        assert_eq!(nice_tps_ceil(9.0), 10.0);
+        assert_eq!(nice_tps_ceil(11.0), 20.0);
+        assert_eq!(nice_tps_ceil(92.0), 100.0);
+        assert_eq!(nice_tps_ceil(1140.0), 2000.0);
+        assert_eq!(nice_tps_ceil(2000.0), 2000.0);
+    }
+
+    #[test]
+    fn format_tps_axis_compact_labels() {
+        assert_eq!(format_tps_axis(0.0), "0");
+        assert_eq!(format_tps_axis(92.0), "92");
+        assert_eq!(format_tps_axis(1000.0), "1k");
+        assert_eq!(format_tps_axis(1500.0), "1.5k");
+        assert_eq!(format_tps_axis(2000.0), "2k");
+        assert_eq!(format_tps_axis(f32::NAN), "—");
     }
 
     fn test_catalog_config() -> config::Config {
@@ -1314,6 +1445,9 @@ use crate::scan::{build_scanned_catalog, scan_discovered, DiscModel};
             preferred: std::sync::Mutex::new(HashMap::new()),
             last_served: std::sync::Mutex::new(HashMap::new()),
             custom_args: std::sync::RwLock::new(HashMap::new()),
+            tps_hist: std::sync::Mutex::new(router::TpsHistory::default()),
+            tps_last_meta: std::sync::Mutex::new(None),
+            tps_live: std::sync::Mutex::new(router::LiveSlotState::default()),
         }
     }
 

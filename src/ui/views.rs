@@ -17,7 +17,7 @@ use crate::{
     ARGS_PLACEHOLDER, BORDER, BORDER_STRONG, CYAN, CYAN_SUB, DESTRUCTIVE, FG, GIB, Glyph, LOG_FG,
     MUTED, SECONDARY, ServeApp, View, EngineFilter, args_icon_box, badge, card, format_bytes,
     hairline, memory_pct, menu_row, open_in_explorer, open_url, paint_dual_stock_chart,
-    paint_glyph, sh_button, short_engine_version,
+    paint_glyph, paint_tps_panel, sh_button, short_engine_version,
 };
 use crate::router::extract_model_path;
 use crate::scan::{
@@ -1720,100 +1720,385 @@ impl crate::ServeApp {
         let active = self.running.iter().filter(|r| **r).count();
         self.back_header(ui, &format!("{} active · 60s", active), false);
         ui.add_space(6.0);
-
-        let ram_total = self.sys.total_memory().max(1) as f64 / GIB;
-        let ram_used = self.sys.used_memory() as f64 / GIB;
-        let ram_pct = memory_pct(ram_used, ram_total);
-        let vram = *locks::lock_recover(&self.vram);
-        let (vram_used, vram_total, vram_pct) = match vram {
-            Some((u, t)) => (u, t, memory_pct(u, t.max(0.001))),
-            None => (0.0, 0.0, 0.0),
-        };
-
-        // Unified Live Dual-Series Stock Chart Card
-        egui::Frame::NONE
-            .fill(card())
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(4.0)
-            .inner_margin(Margin::symmetric(12, 11))
+        egui::ScrollArea::vertical()
+            .id_salt("processes_view_scroll")
             .show(ui, |ui| {
-                // Single-line ticker header
-                ui.horizontal(|ui| {
-                    let (d1, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                    ui.painter().circle_filled(d1.center(), 3.5, DESTRUCTIVE);
-                    ui.label(egui::RichText::new("VRAM").size(10.0).strong().color(MUTED));
-                    ui.label(
-                        egui::RichText::new(format!("{:.0}%", vram_pct))
-                            .size(16.5)
-                            .strong()
-                            .monospace()
-                            .color(DESTRUCTIVE),
-                    );
-                    if vram_total > 0.0 {
-                        ui.label(
-                            egui::RichText::new(format!("{:.1}/{:.0}G", vram_used, vram_total))
-                                .size(10.0)
-                                .monospace()
-                                .color(MUTED),
-                        );
-                    }
+                let ram_total = self.sys.total_memory().max(1) as f64 / GIB;
+                let ram_used = self.sys.used_memory() as f64 / GIB;
+                let ram_pct = memory_pct(ram_used, ram_total);
+                let vram = *locks::lock_recover(&self.vram);
+                let (vram_used, vram_total, vram_pct) = match vram {
+                    Some((u, t)) => (u, t, memory_pct(u, t.max(0.001))),
+                    None => (0.0, 0.0, 0.0),
+                };
 
+                // Unified Live Dual-Series Stock Chart Card
+                egui::Frame::NONE
+                    .fill(card())
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .corner_radius(4.0)
+                    .inner_margin(Margin::symmetric(12, 11))
+                    .show(ui, |ui| {
+                        // Single-line ticker header
+                        ui.horizontal(|ui| {
+                            let (d1, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                            ui.painter().circle_filled(d1.center(), 3.5, DESTRUCTIVE);
+                            ui.label(egui::RichText::new("VRAM").size(10.0).strong().color(MUTED));
+                            ui.label(
+                                egui::RichText::new(format!("{:.0}%", vram_pct))
+                                    .size(16.5)
+                                    .strong()
+                                    .monospace()
+                                    .color(DESTRUCTIVE),
+                            );
+                            if vram_total > 0.0 {
+                                ui.label(
+                                    egui::RichText::new(format!("{:.1}/{:.0}G", vram_used, vram_total))
+                                        .size(10.0)
+                                        .monospace()
+                                        .color(MUTED),
+                                );
+                            }
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("{:.1}/{:.0}G", ram_used, ram_total))
+                                        .size(10.0)
+                                        .monospace()
+                                        .color(MUTED),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("{:.0}%", ram_pct))
+                                        .size(16.5)
+                                        .strong()
+                                        .monospace()
+                                        .color(CYAN),
+                                );
+                                ui.label(egui::RichText::new("RAM").size(10.0).strong().color(MUTED));
+                                let (d2, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                                ui.painter().circle_filled(d2.center(), 3.5, CYAN);
+                            });
+                        });
+
+                        ui.add_space(8.0);
+                        paint_dual_stock_chart(ui, &self.vram_hist, &self.ram_hist);
+                    });
+
+                ui.add_space(10.0);
+                // Throughput (live /slots telemetry + router-observed final timings)
+                {
+                    let (prefill_pts, decode_vals, last_prompt_n, last_cache_n, has_tps) = {
+                        let h = locks::lock_recover(&self.state.tps_hist);
+                        (
+                            h.prefill.iter().copied().collect::<Vec<_>>(),
+                            h.decode.iter().copied().collect::<Vec<_>>(),
+                            h.last_prompt_n,
+                            h.last_cache_n,
+                            !h.is_empty(),
+                        )
+                    };
+                    let tps_meta: Option<(String, String)> =
+                        locks::lock_recover(&self.state.tps_last_meta).clone();
+                    let tps_live = *locks::lock_recover(&self.state.tps_live);
+                    egui::Frame::NONE
+                        .fill(card())
+                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .corner_radius(4.0)
+                        .inner_margin(Margin::symmetric(12, 11))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("THROUGHPUT").size(10.0).strong().color(MUTED),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let count_txt = if !has_tps {
+                                        format!("live /slots · :{}", self.state.cfg.router.port)
+                                    } else {
+                                        format!("pp {} · tg {}", prefill_pts.len(), decode_vals.len())
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(count_txt)
+                                            .size(9.5)
+                                            .monospace()
+                                            .color(MUTED),
+                                    );
+                                    match tps_live.phase {
+                                        router::LivePhase::Idle => {}
+                                        router::LivePhase::Prefill => {
+                                            ui.label(
+                                                egui::RichText::new("LIVE · PP")
+                                                    .size(9.5)
+                                                    .strong()
+                                                    .monospace()
+                                                    .color(CYAN),
+                                            );
+                                            let (d, _) = ui.allocate_exact_size(
+                                                Vec2::splat(6.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().circle_filled(d.center(), 3.0, CYAN);
+                                        }
+                                        router::LivePhase::Decode => {
+                                            ui.label(
+                                                egui::RichText::new("LIVE · TG")
+                                                    .size(9.5)
+                                                    .strong()
+                                                    .monospace()
+                                                    .color(DESTRUCTIVE),
+                                            );
+                                            let (d, _) = ui.allocate_exact_size(
+                                                Vec2::splat(6.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter()
+                                                .circle_filled(d.center(), 3.0, DESTRUCTIVE);
+                                        }
+                                    }
+                                });
+                            });
+                            if has_tps {
+                                ui.add_space(6.0);
+                                let mean = |iter: &mut dyn Iterator<Item = f32>| -> Option<f32> {
+                                    let (sum, n) =
+                                        iter.fold((0.0_f32, 0usize), |(s, c), v| (s + v, c + 1));
+                                    (n > 0).then(|| sum / n as f32)
+                                };
+                                let prefill_avg = mean(
+                                    &mut prefill_pts
+                                        .iter()
+                                        .filter(|p| p.prompt_n >= 16 && p.tps > 0.0)
+                                        .map(|p| p.tps),
+                                )
+                                .or_else(|| {
+                                    mean(&mut prefill_pts.iter().filter(|p| p.tps > 0.0).map(|p| p.tps))
+                                });
+                                let decode_avg = mean(
+                                    &mut decode_vals.iter().copied().filter(|&v| v > 0.0),
+                                );
+                                let prefill_vals: Vec<f32> =
+                                    prefill_pts.iter().map(|p| p.tps).collect();
+                                let last_prefill =
+                                    prefill_pts.last().map(|p| p.tps).unwrap_or(0.0);
+                                let last_decode = decode_vals.last().copied().unwrap_or(0.0);
+
+                                let paint_series_header = |ui: &mut egui::Ui,
+                                                           label: &str,
+                                                           val: f32,
+                                                           avg: Option<f32>,
+                                                           avg_prec: usize,
+                                                           col: Color32| {
+                                    ui.horizontal(|ui| {
+                                        let (d, _) =
+                                            ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                                        ui.painter().circle_filled(d.center(), 3.5, col);
+                                        ui.label(
+                                            egui::RichText::new(label)
+                                                .size(10.0)
+                                                .strong()
+                                                .color(MUTED),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(if val > 0.0 {
+                                                format!("{:.1}", val)
+                                            } else {
+                                                "—".into()
+                                            })
+                                            .size(13.5)
+                                            .strong()
+                                            .monospace()
+                                            .color(col),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new("t/s")
+                                                .size(9.5)
+                                                .monospace()
+                                                .color(MUTED),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(
+                                                egui::RichText::new(match avg {
+                                                    Some(v) => format!("avg {:.*}", avg_prec, v),
+                                                    None => "avg —".into(),
+                                                })
+                                                .size(9.5)
+                                                .monospace()
+                                                .color(MUTED),
+                                            );
+                                        });
+                                    });
+                                };
+
+                                // Top Panel — Prefill (CYAN)
+                                paint_series_header(ui, "PREFILL", last_prefill, prefill_avg, 0, CYAN);
+                                paint_tps_panel(ui, &prefill_vals, CYAN, false);
+                                ui.add_space(4.0);
+                                // Bottom Panel — Decode (DESTRUCTIVE)
+                                paint_series_header(
+                                    ui,
+                                    "DECODE",
+                                    last_decode,
+                                    decode_avg,
+                                    1,
+                                    DESTRUCTIVE,
+                                );
+                                paint_tps_panel(ui, &decode_vals, DESTRUCTIVE, true);
+                                ui.add_space(6.0);
+                                if let Some((model, engine)) = &tps_meta {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!("{} · {}", model, engine))
+                                                .size(9.5)
+                                                .monospace()
+                                                .color(MUTED),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
+                                match tps_live.phase {
+                                    router::LivePhase::Prefill => {
+                                        let txt = if tps_live.prompt_total > 0 {
+                                            format!(
+                                                "prefill {}/{} tok · cache {}",
+                                                tps_live.prompt_n,
+                                                tps_live.prompt_total,
+                                                tps_live.cache_n
+                                            )
+                                        } else {
+                                            format!(
+                                                "prefill {} tok · cache {}",
+                                                tps_live.prompt_n, tps_live.cache_n
+                                            )
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(txt)
+                                                    .size(9.5)
+                                                    .monospace()
+                                                    .color(CYAN),
+                                            )
+                                            .truncate(),
+                                        );
+                                    }
+                                    router::LivePhase::Decode => {
+                                        let total_prompt = tps_live
+                                            .prompt_total
+                                            .max(tps_live.prompt_n.saturating_add(tps_live.cache_n));
+                                        let txt = if total_prompt > 0 {
+                                            let cache_pct = (tps_live.cache_n as f32
+                                                / total_prompt as f32)
+                                                * 100.0;
+                                            format!(
+                                                "decode {} tok · cache {}/{} ({:.0}%)",
+                                                tps_live.n_decoded,
+                                                tps_live.cache_n,
+                                                total_prompt,
+                                                cache_pct
+                                            )
+                                        } else {
+                                            format!("decode {} tok", tps_live.n_decoded)
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(txt)
+                                                    .size(9.5)
+                                                    .monospace()
+                                                    .color(DESTRUCTIVE),
+                                            )
+                                            .truncate(),
+                                        );
+                                    }
+                                    router::LivePhase::Idle => {
+                                        let total_prompt =
+                                            last_prompt_n.saturating_add(last_cache_n);
+                                        if total_prompt > 0 {
+                                            let cache_pct = (last_cache_n as f32
+                                                / total_prompt as f32)
+                                                * 100.0;
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(format!(
+                                                        "cache {}/{} ({:.0}%) · prefill {} tok",
+                                                        last_cache_n,
+                                                        total_prompt,
+                                                        cache_pct,
+                                                        last_prompt_n
+                                                    ))
+                                                    .size(9.5)
+                                                    .monospace()
+                                                    .color(MUTED),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                    }
+                                }
+                            } else {
+                                ui.add_space(12.0);
+                                let empty_txt = match tps_live.phase {
+                                    router::LivePhase::Prefill if tps_live.prompt_total > 0 => {
+                                        format!(
+                                            "Prefilling {}/{} tok…",
+                                            tps_live.prompt_n, tps_live.prompt_total
+                                        )
+                                    }
+                                    router::LivePhase::Prefill => "Prefilling…".to_string(),
+                                    router::LivePhase::Decode => {
+                                        format!("Decoding {} tok…", tps_live.n_decoded)
+                                    }
+                                    router::LivePhase::Idle => format!(
+                                        "Waiting for inference (live /slots + :{})",
+                                        self.state.cfg.router.port
+                                    ),
+                                };
+                                ui.label(
+                                    egui::RichText::new(empty_txt)
+                                        .size(11.0)
+                                        .color(if tps_live.phase == router::LivePhase::Idle {
+                                            MUTED
+                                        } else {
+                                            FG
+                                        }),
+                                );
+                                ui.add_space(12.0);
+                            }
+                        });
+                }
+
+                ui.add_space(12.0);
+                // Processes list header
+                let installed_engines: Vec<(usize, config::EngineCfg)> = self
+                    .state
+                    .cfg
+                    .engines
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        self.is_installed(e) && router::effective_enabled(&self.state, e)
+                    })
+                    .map(|(i, e)| (i, e.clone()))
+                    .collect();
+                let running_installed = installed_engines
+                    .iter()
+                    .filter(|(i, _)| self.running.get(*i).copied().unwrap_or(false))
+                    .count();
+
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("PROCESSES").size(10.0).strong().color(MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            egui::RichText::new(format!("{:.1}/{:.0}G", ram_used, ram_total))
-                                .size(10.0)
-                                .monospace()
-                                .color(MUTED),
+                            egui::RichText::new(format!(
+                                "{} of {} running",
+                                running_installed,
+                                installed_engines.len()
+                            ))
+                            .size(10.5)
+                            .monospace()
+                            .color(MUTED),
                         );
-                        ui.label(
-                            egui::RichText::new(format!("{:.0}%", ram_pct))
-                                .size(16.5)
-                                .strong()
-                                .monospace()
-                                .color(CYAN),
-                        );
-                        ui.label(egui::RichText::new("RAM").size(10.0).strong().color(MUTED));
-                        let (d2, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                        ui.painter().circle_filled(d2.center(), 3.5, CYAN);
                     });
                 });
+                ui.add_space(6.0);
 
-                ui.add_space(8.0);
-                paint_dual_stock_chart(ui, &self.vram_hist, &self.ram_hist);
-            });
-
-        ui.add_space(12.0);
-        // Processes list header
-        let installed_engines: Vec<(usize, config::EngineCfg)> = self
-            .state
-            .cfg
-            .engines
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| self.is_installed(e) && router::effective_enabled(&self.state, e))
-            .map(|(i, e)| (i, e.clone()))
-            .collect();
-        let running_installed = installed_engines
-            .iter()
-            .filter(|(i, _)| self.running.get(*i).copied().unwrap_or(false))
-            .count();
-
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("PROCESSES").size(10.0).strong().color(MUTED));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    egui::RichText::new(format!("{} of {} running", running_installed, installed_engines.len()))
-                        .size(10.5)
-                        .monospace()
-                        .color(MUTED),
-                );
-            });
-        });
-        ui.add_space(6.0);
-
-        egui::ScrollArea::vertical()
-            .id_salt("proc_list_scroll")
-            .show(ui, |ui| {
                 egui::Frame::NONE
                     .fill(card())
                     .stroke(Stroke::new(1.0_f32, BORDER))
@@ -1824,7 +2109,8 @@ impl crate::ServeApp {
                             let running = self.running.get(*i).copied().unwrap_or(false);
                             ui.add_space(5.0);
                             ui.horizontal(|ui| {
-                                let (dr, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                                let (dr, _) =
+                                    ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
                                 let dot_col = if running {
                                     CYAN
                                 } else {
@@ -1835,16 +2121,25 @@ impl crate::ServeApp {
                                 ui.label(egui::RichText::new(&e.name).size(11.5).strong().color(FG));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let sub = if running {
-                                        let active_m = locks::lock_recover(&self.state.active_model).clone()
-                                            .and_then(|(m, eng)| if eng == e.name { Some(m) } else { None });
-                                        let m = active_m.as_deref()
+                                        let active_m = locks::lock_recover(&self.state.active_model)
+                                            .clone()
+                                            .and_then(|(m, eng)| {
+                                                if eng == e.name { Some(m) } else { None }
+                                            });
+                                        let m = active_m
+                                            .as_deref()
                                             .or_else(|| e.models.first().map(|m| m.id.as_str()))
                                             .unwrap_or("active");
                                         format!(":{} · {}", e.port, m)
                                     } else {
                                         format!(":{} · idle", e.port)
                                     };
-                                    ui.label(egui::RichText::new(sub).size(9.5).monospace().color(MUTED));
+                                    ui.label(
+                                        egui::RichText::new(sub)
+                                            .size(9.5)
+                                            .monospace()
+                                            .color(MUTED),
+                                    );
                                 });
                             });
                             ui.add_space(5.0);
@@ -1855,9 +2150,5 @@ impl crate::ServeApp {
                     });
             });
 
-        let avail = ui.available_height();
-        if avail > 26.0 {
-            ui.add_space(avail - 26.0);
-        }
     }
 }
