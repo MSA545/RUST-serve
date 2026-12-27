@@ -3084,6 +3084,7 @@ use crate::update::{
             stop_timeout_s: Some(1),
             api_key: Some("secret-ext-key".into()),
             model_id: Some("ext-chat".into()),
+            icon: None,
             ..Default::default()
         };
         let cfg = Config {

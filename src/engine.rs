@@ -2,7 +2,7 @@ use crate::config::{EngineCfg, EngineKind};
 use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System};
@@ -30,20 +30,68 @@ fn preflight_cmd(cfg: &EngineCfg) -> Result<()> {
     if cfg.cmd.contains("CHANGE-ME") {
         bail!("engine '{}' cmd contains placeholder CHANGE-ME: {}", cfg.name, cfg.cmd);
     }
+    let lower = cfg.cmd.to_ascii_lowercase();
     let looks_like_path = cfg.cmd.contains('\\')
         || cfg.cmd.contains('/')
-        || cfg.cmd.to_ascii_lowercase().ends_with(".exe");
-    if looks_like_path && !Path::new(&cfg.cmd).exists() {
+        || lower.ends_with(".exe")
+        || lower.ends_with(".bat")
+        || lower.ends_with(".cmd")
+        || lower.ends_with(".py");
+    let exists = Path::new(&cfg.cmd).exists()
+        || (Path::new(&cfg.cmd).is_relative()
+            && cfg.cwd.as_deref().is_some_and(|cwd| Path::new(cwd).join(&cfg.cmd).exists()));
+    if looks_like_path && !exists {
         bail!("engine '{}' executable not found: {}", cfg.name, cfg.cmd);
     }
     Ok(())
 }
 
+/// Resolve `cfg.cmd` into a directly spawnable `(program, args, default_cwd)`.
+/// `.bat`/`.cmd` starters go through `cmd.exe /c`; `.py` starters prefer a
+/// `venv`/`.venv` `python.exe` beside the script (or under `cfg.cwd`).
+/// `default_cwd` is only used by `build_command` when `cfg.cwd` is `None`.
+fn resolve_program_and_args(cfg: &EngineCfg) -> (String, Vec<String>, Option<PathBuf>) {
+    let lower = cfg.cmd.to_ascii_lowercase();
+    let parent = |p: &Path| p.parent().filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf);
+    if lower.ends_with(".bat") || lower.ends_with(".cmd") {
+        let mut args = vec!["/c".to_string(), cfg.cmd.clone()];
+        args.extend(cfg.args.iter().cloned());
+        return ("cmd.exe".to_string(), args, parent(Path::new(&cfg.cmd)));
+    }
+    if lower.ends_with(".py") {
+        let script_parent = parent(Path::new(&cfg.cmd));
+        let mut bases: Vec<&Path> = Vec::new();
+        if let Some(d) = script_parent.as_deref() {
+            bases.push(d);
+        }
+        if let Some(cwd) = cfg.cwd.as_deref() {
+            bases.push(Path::new(cwd));
+        }
+        let program = bases
+            .into_iter()
+            .find_map(|b| {
+                ["venv", ".venv"]
+                    .into_iter()
+                    .map(|v| b.join(v).join("Scripts").join("python.exe"))
+                    .find(|p| p.is_file())
+            })
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "python".to_string());
+        let mut args = vec![cfg.cmd.clone()];
+        args.extend(cfg.args.iter().cloned());
+        return (program, args, parent(Path::new(&cfg.cmd)));
+    }
+    (cfg.cmd.clone(), cfg.args.clone(), None)
+}
+
 fn build_command(cfg: &EngineCfg) -> Result<Command> {
-    let mut c = Command::new(&cfg.cmd);
-    c.args(&cfg.args);
+    let (program, args, default_cwd) = resolve_program_and_args(cfg);
+    let mut c = Command::new(&program);
+    c.args(&args);
     if let Some(cwd) = &cfg.cwd {
         c.current_dir(cwd);
+    } else if let Some(d) = default_cwd {
+        c.current_dir(d);
     }
     for (k, v) in &cfg.env {
         c.env(k, v);
@@ -315,6 +363,107 @@ mod tests {
         assert!(mgr.is_running("stdin-test").await);
         mgr.stop("stdin-test").await;
         assert!(!mgr.is_running("stdin-test").await);
+    }
+
+    fn test_cfg(cmd: String, args: Vec<String>) -> EngineCfg {
+        EngineCfg {
+            name: "resolve-test".to_string(),
+            cmd,
+            args,
+            ..Default::default()
+        }
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-serve-engine-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn touch_venv(base: &Path, venv: &str) -> PathBuf {
+        let py = base.join(venv).join("Scripts").join("python.exe");
+        std::fs::create_dir_all(py.parent().unwrap()).unwrap();
+        std::fs::write(&py, b"").unwrap();
+        py
+    }
+
+    #[test]
+    fn resolve_bat_uses_cmd_c_and_script_dir() {
+        let dir = temp_dir("bat");
+        let cmd = dir.join("start.bat");
+        let (program, args, cwd) =
+            resolve_program_and_args(&test_cfg(cmd.to_string_lossy().into_owned(), vec!["--port".into(), "5000".into()]));
+        assert_eq!(program, "cmd.exe");
+        assert_eq!(args, vec!["/c", cmd.to_string_lossy().as_ref(), "--port", "5000"]);
+        assert_eq!(cwd, Some(dir.clone()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resolve_cmd_uppercase_uses_cmd_c() {
+        let (program, args, cwd) = resolve_program_and_args(&test_cfg(
+            r"C:\engines\maya\START.CMD".into(),
+            vec!["--port".into(), "8080".into()],
+        ));
+        assert_eq!(program, "cmd.exe");
+        assert_eq!(args, vec!["/c", r"C:\engines\maya\START.CMD", "--port", "8080"]);
+        assert_eq!(cwd, Some(PathBuf::from(r"C:\engines\maya")));
+    }
+
+    #[test]
+    fn resolve_py_prefers_local_venv() {
+        let dir = temp_dir("py-venv");
+        let py = touch_venv(&dir, "venv");
+        let script = dir.join("main.py");
+        let (program, args, cwd) =
+            resolve_program_and_args(&test_cfg(script.to_string_lossy().into_owned(), vec!["--port".into(), "5000".into()]));
+        assert_eq!(program, py.to_string_lossy());
+        assert_eq!(args, vec![script.to_string_lossy().as_ref(), "--port", "5000"]);
+        assert_eq!(cwd, Some(dir.clone()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resolve_py_prefers_local_dot_venv() {
+        let dir = temp_dir("py-dotvenv");
+        let py = touch_venv(&dir, ".venv");
+        let script = dir.join("maya.py");
+        let (program, args, cwd) =
+            resolve_program_and_args(&test_cfg(script.to_string_lossy().into_owned(), vec!["--port".into(), "8080".into()]));
+        assert_eq!(program, py.to_string_lossy());
+        assert_eq!(args, vec![script.to_string_lossy().as_ref(), "--port", "8080"]);
+        assert_eq!(cwd, Some(dir.clone()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resolve_py_without_venv_falls_back_to_python() {
+        let dir = temp_dir("py-novenv");
+        let script = dir.join("main.py");
+        let (program, args, cwd) =
+            resolve_program_and_args(&test_cfg(script.to_string_lossy().into_owned(), vec![]));
+        assert_eq!(program, "python");
+        assert_eq!(args, vec![script.to_string_lossy().as_ref()]);
+        assert_eq!(cwd, Some(dir.clone()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resolve_exe_is_passthrough() {
+        let (program, args, cwd) = resolve_program_and_args(&test_cfg(
+            r"C:\llama\llama.exe".into(),
+            vec!["serve".into(), "--port".into(), "9931".into()],
+        ));
+        assert_eq!(program, r"C:\llama\llama.exe");
+        assert_eq!(args, vec!["serve", "--port", "9931"]);
+        assert_eq!(cwd, None);
     }
 }
 

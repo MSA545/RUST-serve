@@ -113,6 +113,9 @@ pub struct EngineCfg {
     /// Optional model ID advertised for external engines.
     #[serde(default)]
     pub model_id: Option<String>,
+    /// Ikon kustom per engine (key di assets/icons, mis. "maya"). None = fallback nama/kind.
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 impl EngineCfg {

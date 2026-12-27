@@ -41,6 +41,11 @@ const GIB: f64 = 1073741824.0;
 const MEM_HIST_LEN: usize = 60;
 
 const ICO_LLAMA: &[u8] = include_bytes!("../assets/icons/llama.png");
+const ICO_EXLLAMAV3: &[u8] = include_bytes!("../assets/icons/exllamav3.png");
+const ICO_MAYA: &[u8] = include_bytes!("../assets/icons/maya.png");
+const ICO_BASALT: &[u8] = include_bytes!("../assets/icons/basalt.png");
+const ICO_STRATA: &[u8] = include_bytes!("../assets/icons/strata.png");
+const ICO_EXTERNAL: &[u8] = include_bytes!("../assets/icons/external.png");
 
 #[derive(PartialEq, Clone, Copy)]
 enum View {
@@ -102,7 +107,7 @@ struct ServeApp {
     args_editor: Option<(String, String, BTreeMap<String, String>)>,
     scan_roots_extra: Vec<String>,
     serving_busy: Arc<AtomicBool>,
-    serve_notice: Arc<std::sync::Mutex<Option<(String, bool)>>>,
+    serve_notice: Arc<std::sync::Mutex<Option<(String, bool, bool)>>>,
     // Log view state
     app_logs: Vec<String>,
     log_text: String,
@@ -126,7 +131,14 @@ impl ServeApp {
             .unwrap_or(0.0);
 
         let mut icons = HashMap::new();
-        for (k, bytes) in [("llama", ICO_LLAMA)] {
+        for (k, bytes) in [
+            ("llama", ICO_LLAMA),
+            ("exllamav3", ICO_EXLLAMAV3),
+            ("maya", ICO_MAYA),
+            ("basalt", ICO_BASALT),
+            ("strata", ICO_STRATA),
+            ("external", ICO_EXTERNAL),
+        ] {
             if let Some(tex) = decode_png_texture(ctx, k, bytes) {
                 icons.insert(k, tex);
             }
@@ -267,12 +279,31 @@ impl ServeApp {
         self.log_bytes = 0;
     }
 
-    fn paint_engine_icon(&self, ui: &mut egui::Ui, _e: &config::EngineCfg, size: f32, running: bool) {
-        let key = "llama";
+    fn paint_engine_icon(&self, ui: &mut egui::Ui, e: &config::EngineCfg, size: f32, running: bool) {
+        let find_icon = |name: &str| -> Option<&egui::TextureHandle> {
+            self.icons
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v)
+        };
+        let fallback = match e.kind {
+            config::EngineKind::Llama => "llama",
+            config::EngineKind::External => "external",
+        };
+        let tex = e
+            .icon
+            .as_deref()
+            .and_then(find_icon)
+            .or_else(|| find_icon(e.name.as_str()))
+            .or_else(|| find_icon(fallback));
+        let installed = self.is_installed(e);
+        let running = running && installed;
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
         let rounding = if size <= 16.0 { 3.0 } else { 5.0 };
-        if let Some(tex) = self.icons.get(key) {
-            let tint = if running || size <= 16.0 {
+        if let Some(tex) = tex {
+            let tint = if !installed {
+                Color32::from_rgba_unmultiplied(180, 180, 185, 85)
+            } else if running {
                 Color32::WHITE
             } else {
                 Color32::from_rgba_unmultiplied(255, 255, 255, 210)
@@ -358,6 +389,7 @@ impl ServeApp {
         if has_model && launch.is_none() {
             let msg = format!("No shard .gguf found for {}", model_id);
             self.models_foot_flash = Some((msg.clone(), Instant::now()));
+            self.engines_foot_flash = Some((msg.clone(), true, Instant::now()));
             self.push_log(msg);
             return;
         }
@@ -369,7 +401,9 @@ impl ServeApp {
         let effective = custom_args::effective_args(&eng, &model_id, path.as_deref(), &self.engine_custom_args);
         if let Some(p) = &path {
             if let Some(missing) = router::missing_shards_with_ple(p, &effective) {
-                self.models_foot_flash = Some((format!("Shard hilang: {}", missing), Instant::now()));
+                let msg = format!("Shard hilang: {}", missing);
+                self.models_foot_flash = Some((msg.clone(), Instant::now()));
+                self.engines_foot_flash = Some((msg, true, Instant::now()));
                 self.push_log(format!("{}: serve ditolak, {} tidak ada di disk", eng.name, missing));
                 return;
             }
@@ -377,7 +411,9 @@ impl ServeApp {
         if self.serving_busy.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.models_foot_flash = Some((format!("Serving {} on {}...", model_id, eng.name), Instant::now()));
+        let msg = format!("Serving {} on {}...", model_id, eng.name);
+        self.models_foot_flash = Some((msg.clone(), Instant::now()));
+        self.engines_foot_flash = Some((msg, false, Instant::now()));
         self.push_log(format!("{}: serving {}", eng.name, model_id));
         let st = Arc::clone(&self.state);
         let busy = Arc::clone(&self.serving_busy);
@@ -392,11 +428,11 @@ impl ServeApp {
             let _busy = BusyGuard(busy);
             let _swap = st.swap_lock.lock().await;
             let res = router::spawn_and_wait(&st, &eng, &model_id, path.as_deref()).await;
-            let msg = match res {
-                Ok(()) => format!("{}: serving {} (:{})", eng.name, model_id, eng.port),
-                Err((_, err)) => format!("{}: serve failed: {}", eng.name, err),
+            let (msg, is_err) = match res {
+                Ok(()) => (format!("{}: serving {} (:{})", eng.name, model_id, eng.port), false),
+                Err((_, err)) => (format!("{}: serve failed: {}", eng.name, err), true),
             };
-            *locks::lock_recover(&notice) = Some((msg, true));
+            *locks::lock_recover(&notice) = Some((msg, is_err, true));
         });
     }
 
@@ -431,8 +467,9 @@ impl eframe::App for ServeApp {
             }
         }
         let notice = locks::lock_recover(&self.serve_notice).take();
-        if let Some((msg, refresh)) = notice {
+        if let Some((msg, is_err, refresh)) = notice {
             self.models_foot_flash = Some((msg.clone(), Instant::now()));
+            self.engines_foot_flash = Some((msg.clone(), is_err, Instant::now()));
             self.push_log(msg);
             if refresh {
                 self.last_refresh = Instant::now() - Duration::from_secs(2);

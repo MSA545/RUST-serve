@@ -135,6 +135,170 @@ struct BestCandidate {
     dir_key: String,
 }
 
+struct ExternalPreset {
+    name: &'static str,
+    dirs: &'static [&'static str],
+    port: u16,
+    model_id: Option<&'static str>,
+}
+
+fn external_presets() -> [ExternalPreset; 4] {
+    [
+        ExternalPreset { name: "exllamav3", dirs: &["exllamav3", "tabbyapi", "tabby-api"], port: 5000, model_id: None },
+        ExternalPreset { name: "maya", dirs: &["maya-inkling-mini", "maya", "project-maya"], port: 8080, model_id: Some("maya") },
+        ExternalPreset { name: "basalt", dirs: &["basalt"], port: 8092, model_id: None },
+        ExternalPreset { name: "strata", dirs: &["strata"], port: 8093, model_id: None },
+    ]
+}
+
+fn is_file(p: &Path) -> bool { p.is_file() }
+
+fn venv_python(dir: &Path, venv: &str) -> PathBuf {
+    dir.join(venv).join("Scripts").join("python.exe")
+}
+
+/// Detect a starter in `dir`. Returns `(cmd, args)`; `None` when no starter exists.
+fn detect_starter(name: &str, dir: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let py_args = |script: &str| vec![script.to_string()];
+    match name {
+        "exllamav3" => {
+            for venv in ["venv", ".venv"] {
+                let py = venv_python(dir, venv);
+                if is_file(&py) && is_file(&dir.join("main.py")) {
+                    return Some((py, py_args("main.py")));
+                }
+            }
+            if is_file(&dir.join("start.bat")) {
+                return Some((dir.join("start.bat"), Vec::new()));
+            }
+            if is_file(&dir.join("start.py")) {
+                return Some((dir.join("start.py"), Vec::new()));
+            }
+            None
+        }
+        "maya" => {
+            for venv in [".venv", "venv"] {
+                let py = venv_python(dir, venv);
+                if is_file(&py) && is_file(&dir.join("maya.py")) {
+                    return Some((py, vec!["maya.py".into(), "--port".into(), "8080".into()]));
+                }
+            }
+            if is_file(&dir.join("START-MAYA.bat")) {
+                return Some((dir.join("START-MAYA.bat"), vec!["--port".into(), "8080".into()]));
+            }
+            if is_file(&dir.join("maya.py")) {
+                return Some((dir.join("maya.py"), vec!["--port".into(), "8080".into()]));
+            }
+            None
+        }
+        "basalt" | "strata" => {
+            for venv in [".venv", "venv"] {
+                let py = venv_python(dir, venv);
+                if is_file(&py) {
+                    for script in ["main.py", "start.py"] {
+                        if is_file(&dir.join(script)) {
+                            return Some((py.clone(), py_args(script)));
+                        }
+                    }
+                }
+            }
+            if is_file(&dir.join("start.bat")) {
+                return Some((dir.join("start.bat"), Vec::new()));
+            }
+            let exe = dir.join(format!("{name}.exe"));
+            if is_file(&exe) {
+                return Some((exe, Vec::new()));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn find_preset_dir(preset: &ExternalPreset, roots: &[PathBuf]) -> Option<(PathBuf, PathBuf, Vec<String>)> {
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            if !preset.dirs.iter().any(|d| d.eq_ignore_ascii_case(dir_name)) {
+                continue;
+            }
+            if let Some((cmd, args)) = detect_starter(preset.name, &path) {
+                return Some((path, cmd, args));
+            }
+        }
+    }
+    None
+}
+
+fn preset_engine(preset: &ExternalPreset) -> EngineCfg {
+    EngineCfg {
+        name: preset.name.to_string(),
+        cmd: String::new(),
+        args: Vec::new(),
+        port: preset.port,
+        enabled: false,
+        models: Vec::new(),
+        hardware_gate: None,
+        env: HashMap::new(),
+        log: None,
+        cwd: None,
+        repo: None,
+        version: None,
+        update_cmd: None,
+        cudart_root: None,
+        kind: crate::config::EngineKind::External,
+        console: true,
+        ready_path: Some("/v1/models".to_string()),
+        ready_timeout_s: Some(180),
+        stop_timeout_s: Some(15),
+        api_key: None,
+        model_id: preset.model_id.map(str::to_string),
+        icon: Some(preset.name.to_string()),
+    }
+}
+
+/// Read-only auto-detection of built-in external engine presets.
+///
+/// Appends enabled entries for detected installs and disabled placeholders for
+/// undetected/colliding ones. Never persists to `engines.toml`; any existing
+/// engine with a matching name (case-insensitive) wins and is left untouched.
+pub fn discover_external_presets(cfg: &mut Config, exe_dir: Option<&Path>) {
+    let mut roots = candidate_roots(cfg, exe_dir);
+    let mut seen: HashSet<String> = roots.iter().map(|p| dir_key(p)).collect();
+    for root in &cfg.scan_roots {
+        let p = Path::new(root);
+        push_candidate_root(&mut roots, &mut seen, p);
+        if let Some(parent) = p.parent() {
+            push_candidate_root(&mut roots, &mut seen, parent);
+        }
+    }
+    for preset in external_presets() {
+        if cfg.engines.iter().any(|e| e.name.eq_ignore_ascii_case(preset.name)) {
+            continue;
+        }
+        let mut entry = preset_engine(&preset);
+        if let Some((dir, cmd, args)) = find_preset_dir(&preset, &roots) {
+            let port_free = cfg.router.port != preset.port
+                && !cfg.engines.iter().any(|e| e.enabled && e.port == preset.port);
+            let model_id_free = preset.model_id.map_or(true, |mid| {
+                !cfg.engines.iter().any(|e| e.enabled && e.model_id.as_deref().map(str::trim) == Some(mid))
+            });
+            if port_free && model_id_free {
+                entry.enabled = true;
+                entry.cmd = strip_verbatim(cmd).to_string_lossy().into_owned();
+                entry.args = args;
+                entry.cwd = Some(strip_verbatim(dir).to_string_lossy().into_owned());
+            }
+        }
+        cfg.engines.push(entry);
+    }
+}
+
 pub fn discover_engines(
     cfg: &mut Config,
     cfg_path: &Path,
@@ -276,6 +440,7 @@ pub fn discover_engines(
         }
     }
 
+    discover_external_presets(cfg, exe_dir);
     DiscoveryResult {
         adopted_cmds,
         probed_versions,
@@ -310,6 +475,7 @@ mod tests {
             stop_timeout_s: None,
             api_key: None,
             model_id: None,
+            icon: None,
         }
     }
     #[test]
@@ -415,5 +581,133 @@ mod tests {
         let mut e = engine("maya", "C:\\maya\\maya.exe", true);
         e.kind = crate::config::EngineKind::External;
         assert!(!engine_eligible(&e));
+    }
+
+    fn test_config() -> Config {
+        Config {
+            router: crate::config::RouterCfg {
+                port: 8090,
+                auto_swap: false,
+                swap: crate::config::SwapCfg::default(),
+            },
+            engines: Vec::new(),
+            scan_roots: Vec::new(),
+        }
+    }
+
+    struct TempRoot(PathBuf);
+    impl TempRoot {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "rust-serve-discover-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn file(&self, rel: &str) {
+            let p = self.0.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"").unwrap();
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn by_name<'a>(cfg: &'a Config, name: &str) -> &'a EngineCfg {
+        cfg.engines.iter().find(|e| e.name == name).expect(name)
+    }
+
+    #[test]
+    fn external_presets_detect_exllamav3_and_maya_placeholders_others() {
+        let root = TempRoot::new();
+        root.file("exllamav3/venv/Scripts/python.exe");
+        root.file("exllamav3/main.py");
+        root.file("maya-inkling-mini/.venv/Scripts/python.exe");
+        root.file("maya-inkling-mini/maya.py");
+        let mut cfg = test_config();
+        discover_external_presets(&mut cfg, Some(root.path()));
+
+        let ex = by_name(&cfg, "exllamav3");
+        assert!(ex.enabled);
+        assert_eq!(ex.kind, crate::config::EngineKind::External);
+        assert_eq!(ex.port, 5000);
+        assert!(ex.cmd.ends_with(r"venv\Scripts\python.exe") || ex.cmd.ends_with("venv/Scripts/python.exe"));
+        assert_eq!(ex.args, vec!["main.py".to_string()]);
+        assert_eq!(ex.cwd.as_deref(), Some(root.path().join("exllamav3").to_string_lossy().as_ref()));
+        assert_eq!(ex.icon.as_deref(), Some("exllamav3"));
+
+        let maya = by_name(&cfg, "maya");
+        assert!(maya.enabled);
+        assert_eq!(maya.port, 8080);
+        assert!(maya.cmd.ends_with(".venv\\Scripts\\python.exe") || maya.cmd.ends_with(".venv/Scripts/python.exe"));
+        assert_eq!(maya.args, vec!["maya.py".to_string(), "--port".to_string(), "8080".to_string()]);
+        assert_eq!(maya.model_id.as_deref(), Some("maya"));
+
+        for name in ["basalt", "strata"] {
+            let e = by_name(&cfg, name);
+            assert!(!e.enabled, "{name} should be disabled placeholder");
+            assert_eq!(e.cmd, "", "{name} placeholder cmd must be empty");
+            assert_eq!(e.cwd, None);
+            assert_eq!(e.kind, crate::config::EngineKind::External);
+        }
+        assert_eq!(cfg.engines.len(), 4);
+    }
+
+    #[test]
+    fn external_presets_skip_user_configured_engine() {
+        let root = TempRoot::new();
+        root.file("exllamav3/venv/Scripts/python.exe");
+        root.file("exllamav3/main.py");
+        let mut cfg = test_config();
+        let mut user = engine("ExLlamaV3", "C:\\mine\\python.exe", true);
+        user.kind = crate::config::EngineKind::External;
+        user.port = 5000;
+        cfg.engines.push(user);
+        discover_external_presets(&mut cfg, Some(root.path()));
+
+        assert_eq!(cfg.engines.iter().filter(|e| e.name.eq_ignore_ascii_case("exllamav3")).count(), 1);
+        assert_eq!(cfg.engines[0].cmd, "C:\\mine\\python.exe");
+        assert_eq!(cfg.engines.len(), 4); // user entry + 3 remaining presets
+    }
+
+    #[test]
+    fn external_presets_port_collision_disables_preset() {
+        let root = TempRoot::new();
+        root.file("exllamav3/venv/Scripts/python.exe");
+        root.file("exllamav3/main.py");
+        let mut cfg = test_config();
+        let mut blocker = engine("other", "C:\\other\\server.exe", true);
+        blocker.port = 5000;
+        cfg.engines.push(blocker);
+        discover_external_presets(&mut cfg, Some(root.path()));
+
+        let ex = by_name(&cfg, "exllamav3");
+        assert!(!ex.enabled);
+        assert_eq!(ex.cmd, "");
+        assert_eq!(ex.cwd, None);
+    }
+
+    #[test]
+    fn external_presets_router_port_collision_disables_preset() {
+        let root = TempRoot::new();
+        root.file("exllamav3/venv/Scripts/python.exe");
+        root.file("exllamav3/main.py");
+        let mut cfg = test_config();
+        cfg.router.port = 5000;
+        discover_external_presets(&mut cfg, Some(root.path()));
+        let ex = by_name(&cfg, "exllamav3");
+        assert!(!ex.enabled);
+        assert_eq!(ex.cmd, "");
     }
 }

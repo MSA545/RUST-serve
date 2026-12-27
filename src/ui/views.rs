@@ -48,7 +48,16 @@ impl crate::ServeApp {
                 for i in 0..engines_len {
                     let e = self.state.cfg.engines[i].clone();
                     let running = self.running.get(i).copied().unwrap_or(false);
-                    if !router::effective_enabled(&self.state, &e) { continue; }
+                    let is_external = e.kind == config::EngineKind::External;
+                    let installed = self.is_installed(&e);
+                    let unavailable = is_external && !installed;
+                    if !is_external && !router::effective_enabled(&self.state, &e) { continue; }
+                    let ext_ready = is_external
+                        && matches!(
+                            locks::lock_recover(&self.state.external_state).get(&e.name),
+                            Some(router::ExternalStatus::Ready)
+                        );
+                    let is_active = if is_external { ext_ready || running } else { running };
                     if visible_cards > 0 {
                         ui.add_space(6.0);
                     }
@@ -60,10 +69,10 @@ impl crate::ServeApp {
                         .inner_margin(Margin { left: 10, right: 10, top: 18, bottom: 18 })
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                self.paint_engine_icon(ui, &e, 28.0, running);
+                                self.paint_engine_icon(ui, &e, 28.0, if unavailable { false } else { is_active });
                                 ui.add_space(8.0);
                                 ui.add(
-                                    egui::Label::new(egui::RichText::new(&e.name).size(13.5).strong().color(FG))
+                                    egui::Label::new(egui::RichText::new(&e.name).size(13.5).strong().color(if unavailable { Color32::from_rgba_unmultiplied(146, 146, 153, 140) } else { FG }))
                                         .truncate(),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -86,7 +95,7 @@ impl crate::ServeApp {
                                                 ui.painter().circle_filled(
                                                     dot_rect.center(),
                                                     3.25,
-                                                    if running {
+                                                    if is_active {
                                                         CYAN
                                                     } else {
                                                         Color32::from_rgba_unmultiplied(146, 146, 153, 95)
@@ -96,7 +105,7 @@ impl crate::ServeApp {
                                                     egui::RichText::new(format!(":{}", e.port))
                                                         .size(10.0)
                                                         .monospace()
-                                                        .color(MUTED),
+                                                        .color(if unavailable { Color32::from_rgba_unmultiplied(146, 146, 153, 130) } else { MUTED }),
                                                 );
                                             });
                                         });
@@ -683,30 +692,63 @@ impl crate::ServeApp {
 
 
     /// View 2: Engines (Accepted Variant 3: slim editorial hairline, All|Installed, Check for Updates, Start/Stop, Update, 2-step Remove, Install)
+    /// Populate `scan_results` and `state.registered_models` once if not yet scanned.
+    fn ensure_models_scanned(&mut self) {
+        if self.scan_attempted {
+            return;
+        }
+        let mut roots = self.state.cfg.scan_roots.clone();
+        roots.extend(self.scan_roots_extra.iter().cloned());
+        let (results, truncated) = scan_discovered_capped(&roots);
+        self.scan_results = results;
+        self.scan_truncated = truncated;
+        self.scan_attempted = true;
+        let installed_engines: HashSet<String> = self
+            .state
+            .cfg
+            .engines
+            .iter()
+            .filter(|engine| self.is_installed(engine))
+            .map(|engine| engine.name.clone())
+            .collect();
+        let ScannedCatalog { registered, .. } = build_scanned_catalog(
+            &self.state,
+            &installed_engines,
+            &self.engine_custom_args,
+            &self.scan_results,
+            &mut self.selected_model_engine,
+        );
+        self.state.register_models(registered);
+    }
+
     /// Which model the Engines "Start" button launches: what this engine
-    /// served last, else its single saved custom-args profile carrying a
-    /// --model, else the first routable catalog model.
-    pub(crate) fn start_model_for(&self, e: &config::EngineCfg) -> Option<String> {
+    /// served last, else the first (BTreeMap order) saved custom-args
+    /// profile carrying a --model, else the first compatible model (scanning
+    /// local roots first if not yet scanned).
+    pub(crate) fn start_model_for(&mut self, e: &config::EngineCfg) -> Option<String> {
         if let Some(mid) = locks::lock_recover(&self.state.last_served).get(&e.name).cloned() {
             return Some(mid);
         }
-        let mut with_model: Vec<String> = Vec::new();
         if let Some(profiles) = self.engine_custom_args.get(&e.name) {
             for (key, raw) in profiles {
                 if key != "*" {
                     let p = custom_args::parse_custom_args(raw);
-                    if p.error.is_none()
-                        && custom_args::custom_args_have_model_arg(&p.tokens)
-                    {
-                        with_model.push(key.clone());
+                    if p.error.is_none() && custom_args::custom_args_have_model_arg(&p.tokens) {
+                        return Some(key.clone());
+                    }
+                }
+            }
+            if let Some(raw) = profiles.get("*") {
+                let p = custom_args::parse_custom_args(raw);
+                if p.error.is_none() && custom_args::custom_args_have_model_arg(&p.tokens) {
+                    if let Some(mid) = p.target() {
+                        return Some(mid);
                     }
                 }
             }
         }
-        if with_model.len() == 1 {
-            return with_model.pop();
-        }
-        e.models.iter().find(|m| !m.non_routable).map(|m| m.id.clone())
+        self.ensure_models_scanned();
+        self.supported_models_for(&e.name).into_iter().next().map(|m| m.id)
     }
 
     /// Launch path for a Start-resolved model: catalog `path` first, then the
@@ -728,9 +770,8 @@ impl crate::ServeApp {
         let updates: HashMap<String, String> = self.rt.block_on(self.state.updates.lock()).clone();
         let updating: HashSet<String> = self.rt.block_on(self.state.updating.lock()).clone();
 
-        let enabled: Vec<&config::EngineCfg> = self.state.cfg.engines.iter().filter(|e| router::effective_enabled(&self.state, e)).collect();
-        let total = enabled.len();
-        let installed_count = enabled.iter().filter(|e| self.is_installed(e)).count();
+        let total = self.state.cfg.engines.len();
+        let installed_count = self.state.cfg.engines.iter().filter(|e| self.is_installed(e)).count();
         let updates_avail = if self.updates_checked {
             self.state
                 .cfg
@@ -857,14 +898,16 @@ impl crate::ServeApp {
                         let left_w = (ui.available_width() - btn_w - ui.spacing().item_spacing.x).max(40.0);
                         ui.allocate_ui_with_layout(Vec2::new(left_w, 24.0), Layout::left_to_right(Align::Center), |ui| {
                             ui.add(
-                                egui::Label::new(egui::RichText::new(&e.name).size(13.0).strong().color(FG))
+                                egui::Label::new(egui::RichText::new(&e.name).size(13.0).strong().color(if is_external && !installed { MUTED } else { FG }))
                                     .truncate(),
                             );
                         });
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if is_external {
-                                let (lbl, fill, col, border) = if ext_ready {
+                                let (lbl, fill, col, border) = if !installed {
+                                    ("Start", Color32::TRANSPARENT, MUTED, BORDER)
+                                } else if ext_ready {
                                     ("Stop", Color32::TRANSPARENT, DESTRUCTIVE, Color32::from_rgba_unmultiplied(212, 115, 108, 95))
                                 } else {
                                     ("Start", SECONDARY, CYAN, Color32::from_rgba_unmultiplied(118, 179, 189, 85))
@@ -889,7 +932,7 @@ impl crate::ServeApp {
                                         self.push_log(format!("{}: starting", nm));
                                         self.rt.spawn(async move {
                                             if let Err((_, err)) = router::start_external(&st, &nm).await {
-                                                *locks::lock_recover(&notice) = Some((format!("{}: start failed: {}", nm, err), true));
+                                                *locks::lock_recover(&notice) = Some((format!("{}: start failed: {}", nm, err), true, true));
                                             }
                                         });
                                     }
@@ -954,9 +997,10 @@ impl crate::ServeApp {
                                                 self.serve_model_on_engine(e.clone(), mid, raw_path);
                                             }
                                             None => {
-                                                self.push_log(format!(
-                                                    "{}: start failed: no model to serve",
-                                                    e.name
+                                                *locks::lock_recover(&self.serve_notice) = Some((
+                                                    format!("{}: no model to serve — pick one in Models", e.name),
+                                                    true,
+                                                    false,
                                                 ));
                                             }
                                         }
@@ -1043,7 +1087,9 @@ impl crate::ServeApp {
                         ui.add_space(34.0);
                         let left_w = (ui.available_width() - right_w - ui.spacing().item_spacing.x).max(30.0);
                         ui.allocate_ui_with_layout(Vec2::new(left_w, 20.0), Layout::left_to_right(Align::Center), |ui| {
-                            if is_external {
+                            if is_external && !installed {
+                                ui.add(egui::Label::new(egui::RichText::new("Unavailable").size(11.0).monospace().color(MUTED)).truncate());
+                            } else if is_external {
                                 let (badge_txt, badge_col) = match ext_status {
                                     Some(router::ExternalStatus::Starting) => ("Starting…", CYAN_SUB),
                                     Some(router::ExternalStatus::Ready) => ("Ready", CYAN_SUB),
@@ -1442,7 +1488,7 @@ impl crate::ServeApp {
                                 .selected_text(egui::RichText::new(cur_lbl.as_str()).size(10.5))
                                 .show_ui(ui, |ui| {
                                     ui.selectable_value(&mut self.model_engine_filter, "all".to_string(), "All engines");
-                                    for e in &self.state.cfg.engines {
+                                    for e in self.state.cfg.engines.iter().filter(|e| e.kind == config::EngineKind::Llama) {
                                         ui.selectable_value(&mut self.model_engine_filter, e.name.clone(), &e.name);
                                     }
                                 });
