@@ -1,11 +1,11 @@
-use crate::{config::Config, engine};
+use crate::{config::{Config, EngineKind}, engine};
 use crate::toml_edit::set_toml_field;
-use crate::update::wait_ready;
-use axum::body::Body;
-use axum::extract::State;
-use axum::http::StatusCode;
+use crate::update::{wait_ready, wait_ready_external};
+use axum::body::{Bytes, Body};
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use futures::Stream;
 use serde_json::{json, Value};
@@ -66,6 +66,15 @@ pub struct AppState {
     pub tps_last_meta: std::sync::Mutex<Option<(String, String)>>,
     /// Live mid-generation telemetry polled from the active engine's `/slots`.
     pub tps_live: std::sync::Mutex<LiveSlotState>,
+    /// External-engine lifecycle state by engine name.
+    pub external_state: std::sync::Mutex<HashMap<String, ExternalStatus>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalStatus {
+    Starting,
+    Ready,
+    Stopping,
 }
 
 /// Build the shared HTTP client. `read_timeout` bounds each read (including the
@@ -251,6 +260,107 @@ impl Drop for DrainGuard {
     fn drop(&mut self) {
         self.0.draining.store(false, Ordering::SeqCst);
     }
+}
+
+pub async fn prune_dead_ready_externals(state: &Arc<AppState>) {
+    let ready: Vec<String> = crate::locks::lock_recover(&state.external_state)
+        .iter()
+        .filter(|(_, st)| **st == ExternalStatus::Ready)
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in ready {
+        if !state.mgr.is_running(&name).await {
+            let mut map = crate::locks::lock_recover(&state.external_state);
+            if map.get(&name).is_some_and(|st| *st == ExternalStatus::Ready) {
+                map.remove(&name);
+            }
+        }
+    }
+}
+
+fn set_external_status(state: &Arc<AppState>, name: &str, status: ExternalStatus) {
+    crate::locks::lock_recover(&state.external_state).insert(name.to_string(), status);
+}
+
+fn external_status(state: &AppState, name: &str) -> Option<ExternalStatus> {
+    crate::locks::lock_recover(&state.external_state).get(name).copied()
+}
+
+fn clear_external_state(state: &Arc<AppState>, keep: Option<&str>) {
+    let mut map = crate::locks::lock_recover(&state.external_state);
+    map.retain(|name, _| Some(name.as_str()) == keep);
+}
+
+fn ready_external(state: &AppState, name: &str) -> bool {
+    external_status(state, name) == Some(ExternalStatus::Ready)
+}
+
+pub async fn start_external(state: &Arc<AppState>, engine_name: &str) -> Result<(), (StatusCode, String)> {
+    let Some(eng_cfg) = state.cfg.engines.iter().find(|e| e.name == engine_name).cloned() else {
+        return Err((StatusCode::NOT_FOUND, format!("unknown engine '{engine_name}'")));
+    };
+    if eng_cfg.kind != EngineKind::External {
+        return Err((StatusCode::BAD_REQUEST, format!("engine '{engine_name}' is not external")));
+    }
+    if !effective_enabled(state, &eng_cfg) {
+        return Err((StatusCode::BAD_REQUEST, format!("engine '{engine_name}' is disabled")));
+    }
+    let _swap = state.swap_lock.lock().await;
+    set_external_status(state, engine_name, ExternalStatus::Starting);
+    if state.cfg.router.auto_swap {
+        let _drain = DrainGuard::enter(Arc::clone(state));
+        let deadline = Instant::now() + Duration::from_secs(state.cfg.router.swap.drain_timeout_s);
+        while state.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        state.mgr.stop_all_except(Some(engine_name)).await;
+        *crate::locks::lock_recover(&state.active_model) = None;
+        clear_external_state(state, Some(engine_name));
+        set_external_status(state, engine_name, ExternalStatus::Starting);
+    }
+    if state.mgr.is_running(engine_name).await {
+        state.mgr.stop(engine_name).await;
+    }
+    if let Err(e) = state.mgr.start(&eng_cfg).await {
+        crate::locks::lock_recover(&state.external_state).remove(engine_name);
+        return Err((StatusCode::BAD_GATEWAY, format!("engine start failed: {e}")));
+    }
+    let timeout = eng_cfg.effective_ready_timeout_s(state.cfg.router.swap.swap_timeout_s);
+    match wait_ready_external(
+        &state.http,
+        eng_cfg.port,
+        eng_cfg.effective_ready_path(),
+        timeout,
+        eng_cfg.api_key.as_deref(),
+        &state.mgr,
+        engine_name,
+    )
+    .await
+    {
+        Ok(()) => {
+            set_external_status(state, engine_name, ExternalStatus::Ready);
+            Ok(())
+        }
+        Err(msg) => {
+            state.mgr.stop(engine_name).await;
+            crate::locks::lock_recover(&state.external_state).remove(engine_name);
+            Err((StatusCode::BAD_GATEWAY, msg))
+        }
+    }
+}
+
+pub async fn stop_external(state: &Arc<AppState>, engine_name: &str) {
+    let _swap = state.swap_lock.lock().await;
+    set_external_status(state, engine_name, ExternalStatus::Stopping);
+    {
+        let _drain = DrainGuard::enter(Arc::clone(state));
+        let deadline = Instant::now() + Duration::from_secs(state.cfg.router.swap.drain_timeout_s);
+        while state.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    state.mgr.stop(engine_name).await;
+    crate::locks::lock_recover(&state.external_state).remove(engine_name);
 }
 
 pub const TPS_HISTORY_CAP: usize = 60;
@@ -502,12 +612,15 @@ async fn active_slots_target(state: &AppState) -> Option<(u16, String, String)> 
     let active = crate::locks::lock_recover(&state.active_model).clone();
     if let Some((model, eng_name)) = active {
         if let Some(eng) = state.cfg.engines.iter().find(|e| e.name == eng_name) {
-            if state.mgr.is_running(&eng.name).await {
+            if eng.kind == EngineKind::Llama && state.mgr.is_running(&eng.name).await {
                 return Some((eng.port, model, eng.name.clone()));
             }
         }
     }
     for eng in &state.cfg.engines {
+        if eng.kind != EngineKind::Llama {
+            continue;
+        }
         if state.mgr.is_running(&eng.name).await {
             let model = crate::locks::lock_recover(&state.last_served)
                 .get(&eng.name)
@@ -765,6 +878,7 @@ pub fn router(state: Shared) -> Router {
     Router::new()
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/*tail", any(passthrough_v1))
         .with_state(state)
 }
 
@@ -845,7 +959,8 @@ pub fn is_gguf_path(path: &str, model_id: &str) -> bool {
 }
 
 pub fn is_engine_usable(state: &AppState, engine: &crate::config::EngineCfg) -> bool {
-    effective_enabled(state, engine)
+    engine.kind == EngineKind::Llama
+        && effective_enabled(state, engine)
         && crate::locks::read_recover(&state.routable).contains(&engine.name)
         && !effective_cmd(state, engine).contains("CHANGE-ME")
         && !effective_cmd(state, engine).is_empty()
@@ -919,7 +1034,8 @@ pub fn compatible_engines_for_model<'a>(
     }
     let path = effective_model_path(state, registered, model_id, explicit_path, custom);
     let custom_claimed = cfg.engines.iter().any(|e| {
-        effective_enabled(state, e)
+        e.kind == EngineKind::Llama
+            && effective_enabled(state, e)
             && custom.get(&e.name).is_some_and(|p| {
                 crate::custom_args::profile_expands_model(p, model_id, path.as_deref())
             })
@@ -1150,6 +1266,9 @@ fn list_models_value(s: &AppState) -> Value {
     let mut data = Vec::new();
     let mut catalog_ids = HashSet::new();
     for e in &s.cfg.engines {
+        if e.kind != EngineKind::Llama {
+            continue;
+        }
         if !crate::locks::read_recover(&s.routable).contains(&e.name) {
             continue;
         }
@@ -1173,6 +1292,25 @@ fn list_models_value(s: &AppState) -> Value {
         if let Some(eng) = compatible_engines_for_model(s, &reg, &id, None, &custom).into_iter().next() {
             data.push(json!({
                 "id": id, "object": "model", "owned_by": eng.name,
+            }));
+        }
+    }
+    {
+        let external = crate::locks::lock_recover(&s.external_state);
+        for e in &s.cfg.engines {
+            if e.kind != EngineKind::External
+                || external.get(&e.name).copied() != Some(ExternalStatus::Ready)
+            {
+                continue;
+            }
+            let Some(id) = e.model_id.as_deref().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            if !catalog_ids.insert(id.to_string()) {
+                continue;
+            }
+            data.push(json!({
+                "id": id, "object": "model", "owned_by": e.name,
             }));
         }
     }
@@ -1278,8 +1416,9 @@ pub async fn spawn_and_wait(
             state.mgr.stop(prev).await;
         }
     }
-    if state.mgr.is_running(&engine.name).await {
-        state.mgr.stop(&engine.name).await;
+    if state.cfg.router.auto_swap {
+        state.mgr.stop_all_except(Some(&engine.name)).await;
+        clear_external_state(state, None);
     }
     let mut spawn_cfg = effective_engine_cfg(state, engine);
     spawn_cfg.args = effective;
@@ -1300,7 +1439,27 @@ pub async fn spawn_and_wait(
     Ok(())
 }
 
-async fn chat(State(s): State<Shared>, body: Json<Value>) -> Response {
+async fn chat(State(s): State<Shared>, mut headers: HeaderMap, body: Json<Value>) -> Response {
+    if let Some(model) = body.0.get("model").and_then(|v| v.as_str()) {
+        if let Some(eng) = s.cfg.engines.iter().find(|e| {
+            e.kind == EngineKind::External
+                && e.model_id.as_deref() == Some(model)
+                && ready_external(&s, &e.name)
+        }).cloned() {
+            headers
+                .entry(header::CONTENT_TYPE)
+                .or_insert_with(|| header::HeaderValue::from_static("application/json"));
+            return proxy_external(
+                &s,
+                &eng,
+                Method::POST,
+                "/v1/chat/completions",
+                headers,
+                Bytes::from(serde_json::to_vec(&body.0).unwrap_or_default()),
+            )
+            .await;
+        }
+    }
     let model = body.0.get("model").and_then(|v| v.as_str()).unwrap_or("");
     let (cfg, model_path, has_custom_model) = {
         let reg = crate::locks::read_recover(&s.registered_models);
@@ -1416,6 +1575,108 @@ async fn forward(
     }
 }
 
+struct ProxyGuardedStream<S> {
+    inner: Pin<Box<S>>,
+    _guard: FlightGuard,
+}
+impl<S, B, E> Stream for ProxyGuardedStream<S>
+where
+    S: Stream<Item = Result<B, E>> + Send + 'static,
+{
+    type Item = Result<B, E>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
+fn hop_by_hop(name: &header::HeaderName) -> bool {
+    matches!(
+        name.as_str().to_ascii_lowercase().as_str(),
+        "host" | "connection" | "keep-alive" | "proxy-authenticate" | "proxy-authorization"
+            | "te" | "trailers" | "transfer-encoding" | "upgrade" | "content-length"
+    )
+}
+
+async fn proxy_external(
+    state: &Shared,
+    eng: &crate::config::EngineCfg,
+    method: Method,
+    path_and_query: &str,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let guard = FlightGuard::acquire(state.clone());
+    if !state.mgr.is_running(&eng.name).await {
+        drop(guard);
+        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("external engine '{}' is not running", eng.name) }))).into_response();
+    }
+    let url = format!("http://127.0.0.1:{}{}", eng.port, path_and_query);
+    let mut req = state.http.request(method, &url);
+    let override_auth = eng.api_key.as_deref().filter(|k| !k.is_empty());
+    for (name, value) in headers.iter() {
+        if !hop_by_hop(name) && !(override_auth.is_some() && *name == header::AUTHORIZATION) {
+            req = req.header(name.clone(), value.clone());
+        }
+    }
+    if let Some(key) = override_auth {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {key}"));
+    }
+    req = req.body(body);
+    match req.send().await {
+        Ok(r) => {
+            let status = StatusCode::from_u16(r.status().as_u16()).unwrap_or(StatusCode::OK);
+            let mut builder = Response::builder().status(status);
+            for (name, value) in r.headers().iter() {
+                if !hop_by_hop(name) {
+                    builder = builder.header(name.clone(), value.clone());
+                }
+            }
+            let stream = ProxyGuardedStream { inner: Box::pin(r.bytes_stream()), _guard: guard };
+            builder
+                .body(Body::from_stream(stream))
+                .unwrap_or_else(|_| Response::new(Body::empty()))
+        }
+        Err(e) => {
+            drop(guard);
+            (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))).into_response()
+        }
+    }
+}
+
+async fn passthrough_v1(State(s): State<Shared>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let method = parts.method;
+    let path_and_query = parts.uri.path_and_query().map(|pq| pq.as_str().to_string()).unwrap_or_else(|| "/v1/".to_string());
+    let headers = parts.headers;
+    let is_json = headers.get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response(),
+    };
+    let peek_model: Option<String> = if is_json && !matches!(method, Method::GET | Method::HEAD) {
+        serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| v.get("model").and_then(|m| m.as_str()).map(|m| m.to_string()))
+    } else {
+        None
+    };
+    if let Some(model) = peek_model {
+        if let Some(eng) = s.cfg.engines.iter().find(|e| e.kind == EngineKind::External && e.model_id.as_deref() == Some(model.as_str()) && ready_external(&s, &e.name)).cloned() {
+            return proxy_external(&s, &eng, method, &path_and_query, headers, bytes).await;
+        }
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("external model '{model}' is not ready") }))).into_response();
+    }
+    let ready: Vec<crate::config::EngineCfg> = s.cfg.engines.iter()
+        .filter(|e| e.kind == EngineKind::External && ready_external(&s, &e.name))
+        .cloned()
+        .collect();
+    match ready.len() {
+        0 => (StatusCode::NOT_FOUND, Json(json!({ "error": "no ready external engine" }))).into_response(),
+        1 => proxy_external(&s, &ready[0], method, &path_and_query, headers, bytes).await,
+        _ => (StatusCode::BAD_REQUEST, Json(json!({ "error": "multiple ready external engines; specify model" }))).into_response(),
+    }
+}
+
 /// Extract zip ke dir target (zip-slip guard), streaming langsung ke disk.
 /// Cap per entry melindungi dari zip bomb; metadata `size` dicek dulu, lalu
 /// `take(cap + 1)` memaksa enforcement walau metadata bohong. CRC32 zip
@@ -1519,14 +1780,7 @@ use crate::update::{
             port: 19999,
             enabled: true,
             models,
-            hardware_gate: None,
-            env: HashMap::new(),
-            log: None,
-            cwd: None,
-            repo: None,
-            version: None,
-            update_cmd: None,
-            cudart_root: None,
+            ..Default::default()
         }
     }
 
@@ -1563,6 +1817,7 @@ use crate::update::{
             tps_hist: Default::default(),
             tps_last_meta: Default::default(),
             tps_live: Default::default(),
+            external_state: Default::default(),
             http: http_client(),
         }
     }
@@ -1766,10 +2021,12 @@ use crate::update::{
             tps_hist: Default::default(),
             tps_last_meta: Default::default(),
             tps_live: Default::default(),
+            external_state: Default::default(),
             http: http_client(),
         });
         let resp = chat(
             State(state),
+            HeaderMap::new(),
             Json(json!({ "model": "catalog-only-model", "messages": [] })),
         )
         .await;
@@ -1819,6 +2076,7 @@ use crate::update::{
             tps_hist: Default::default(),
             tps_last_meta: Default::default(),
             tps_live: Default::default(),
+            external_state: Default::default(),
             http: http_client(),
         };
         state.register_models([
@@ -2184,6 +2442,7 @@ use crate::update::{
             tps_hist: Default::default(),
             tps_last_meta: Default::default(),
             tps_live: Default::default(),
+            external_state: Default::default(),
             http: http_client(),
         });
 
@@ -2304,6 +2563,7 @@ use crate::update::{
             tps_hist: Default::default(),
             tps_last_meta: Default::default(),
             tps_live: Default::default(),
+            external_state: Default::default(),
             http: http_client(),
         })
     }
@@ -2334,7 +2594,7 @@ use crate::update::{
         let _stub = start_stub(port).await;
         let state = stub_state(stub_engine(port), true);
         assert!(!state.mgr.is_running("stub-eng").await);
-        let resp = chat(State(Arc::clone(&state)), Json(json!({ "model": "stub-model", "messages": [] }))).await;
+        let resp = chat(State(Arc::clone(&state)), HeaderMap::new(), Json(json!({ "model": "stub-model", "messages": [] }))).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(state.mgr.is_running("stub-eng").await);
         assert!(crate::locks::lock_recover(&state.active_model).is_some());
@@ -2348,7 +2608,7 @@ use crate::update::{
         drop(probe);
         let _stub = start_stub(port).await;
         let state = stub_state(stub_engine(port), false);
-        let resp = chat(State(Arc::clone(&state)), Json(json!({ "model": "stub-model", "messages": [] }))).await;
+        let resp = chat(State(Arc::clone(&state)), HeaderMap::new(), Json(json!({ "model": "stub-model", "messages": [] }))).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(!state.mgr.is_running("stub-eng").await);
         drop(resp);
@@ -2714,5 +2974,181 @@ use crate::update::{
         assert_eq!(h.decode[2], 125.0);
         assert_eq!(h.last_prompt_n, 4096);
         assert_eq!(h.last_cache_n, 100);
+    }
+
+    #[test]
+    fn external_engine_rejected_by_llama_resolution() {
+        let mut ext = test_engine("ext", vec![]);
+        ext.kind = EngineKind::External;
+        ext.args = vec!["--model".into(), "x.gguf".into()];
+        ext.model_id = Some("ext-model".into());
+        let cfg = Config {
+            router: crate::config::RouterCfg { port: 8090, auto_swap: false, swap: Default::default() },
+            engines: vec![ext.clone()],
+            scan_roots: vec![],
+        };
+        let state = test_state(cfg, ["ext".to_string()].into_iter().collect());
+        assert!(!is_engine_usable(&state, &ext));
+        assert!(compatible_engines_for_model(&state, &HashMap::new(), "ext-model", None, &HashMap::new()).is_empty());
+        assert!(supported_models_for_engine(&state, &HashMap::new(), "ext", &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn list_models_emits_only_ready_external() {
+        let mut ext = test_engine("ext", vec![]);
+        ext.kind = EngineKind::External;
+        ext.model_id = Some("ext-model".into());
+        let mut starting = test_engine("starting", vec![]);
+        starting.kind = EngineKind::External;
+        starting.model_id = Some("starting-model".into());
+        let mut stopping = test_engine("stopping", vec![]);
+        stopping.kind = EngineKind::External;
+        stopping.model_id = Some("stopping-model".into());
+        let mut stopped = test_engine("stopped", vec![]);
+        stopped.kind = EngineKind::External;
+        stopped.model_id = Some("stopped-model".into());
+        let cfg = Config {
+            router: crate::config::RouterCfg { port: 8090, auto_swap: false, swap: Default::default() },
+            engines: vec![ext, starting, stopping, stopped],
+            scan_roots: vec![],
+        };
+        let state = test_state(cfg, HashSet::new());
+        *crate::locks::lock_recover(&state.external_state) = [
+            ("ext".to_string(), ExternalStatus::Ready),
+            ("starting".to_string(), ExternalStatus::Starting),
+            ("stopping".to_string(), ExternalStatus::Stopping),
+        ].into_iter().collect();
+        let data = list_models_value(&state)["data"].as_array().unwrap().clone();
+        let ids: Vec<&str> = data.iter().filter_map(|v| v["id"].as_str()).collect();
+        assert_eq!(ids, vec!["ext-model"]);
+        assert_eq!(data[0]["owned_by"], "ext");
+        assert_eq!(data[0]["object"], "model");
+    }
+
+    #[tokio::test]
+    async fn external_router_lifecycle_chat_and_passthrough() {
+        #[derive(Clone, Default)]
+        struct Seen {
+            calls: Arc<std::sync::Mutex<Vec<(String, Option<String>, Vec<String>, Option<String>, String)>>>,
+        }
+        let seen = Seen::default();
+        let seen_clone = seen.clone();
+        let upstream = Router::new()
+            .route("/health", get(|| async { StatusCode::OK }))
+            .route(
+                "/v1/*tail",
+                any(move |req: Request| {
+                    let seen = seen_clone.clone();
+                    async move {
+                        let path = req.uri().path().to_string();
+                        let ct = req
+                            .headers()
+                            .get(header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let auths: Vec<String> = req
+                            .headers()
+                            .get_all(header::AUTHORIZATION)
+                            .iter()
+                            .filter_map(|v| v.to_str().ok().map(str::to_string))
+                            .collect();
+                        let custom = req
+                            .headers()
+                            .get("x-custom-client")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let body = axum::body::to_bytes(req.into_body(), usize::MAX)
+                            .await
+                            .unwrap_or_default();
+                        let body_s = String::from_utf8_lossy(&body).into_owned();
+                        crate::locks::lock_recover(&seen.calls).push((path.clone(), ct, auths, custom, body_s));
+                        Json(json!({ "ok": true, "path": path }))
+                    }
+                }),
+            );
+        let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        let up_task = tokio::spawn(async move {
+            let _ = axum::serve(up_listener, upstream).await;
+        });
+
+        let ext = crate::config::EngineCfg {
+            name: "ext-mock".to_string(),
+            cmd: std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into()),
+            args: vec!["/C".into(), "set".into(), "/p".into(), "x=".into()],
+            port: up_port,
+            enabled: true,
+            kind: EngineKind::External,
+            ready_path: Some("/health".into()),
+            ready_timeout_s: Some(5),
+            stop_timeout_s: Some(1),
+            api_key: Some("secret-ext-key".into()),
+            model_id: Some("ext-chat".into()),
+            ..Default::default()
+        };
+        let cfg = Config {
+            router: crate::config::RouterCfg {
+                port: 0,
+                auto_swap: true,
+                swap: Default::default(),
+            },
+            engines: vec![ext],
+            scan_roots: vec![],
+        };
+        let state = Arc::new(test_state(cfg, HashSet::new()));
+
+        start_external(&state, "ext-mock").await.expect("start_external");
+        assert_eq!(
+            crate::locks::lock_recover(&state.external_state).get("ext-mock").copied(),
+            Some(ExternalStatus::Ready)
+        );
+
+        let router_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router_port = router_listener.local_addr().unwrap().port();
+        let app = router(Arc::clone(&state));
+        let router_task = tokio::spawn(async move {
+            let _ = axum::serve(router_listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let chat_resp = client
+            .post(format!("http://127.0.0.1:{router_port}/v1/chat/completions"))
+            .header("x-custom-client", "reina-check")
+            .header(header::AUTHORIZATION, "Bearer old-client-token")
+            .json(&json!({ "model": "ext-chat", "messages": [{"role": "user", "content": "hi"}] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chat_resp.status(), StatusCode::OK);
+        let chat_json: Value = chat_resp.json().await.unwrap();
+        assert_eq!(chat_json["path"], "/v1/chat/completions");
+
+        let comp_resp = client
+            .post(format!("http://127.0.0.1:{router_port}/v1/completions"))
+            .json(&json!({ "prompt": "hello" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(comp_resp.status(), StatusCode::OK);
+        let comp_json: Value = comp_resp.json().await.unwrap();
+        assert_eq!(comp_json["path"], "/v1/completions");
+
+        let recorded = crate::locks::lock_recover(&seen.calls).clone();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].0, "/v1/chat/completions");
+        assert_eq!(recorded[0].1.as_deref(), Some("application/json"));
+        assert_eq!(recorded[0].2, vec!["Bearer secret-ext-key"]);
+        assert_eq!(recorded[0].3.as_deref(), Some("reina-check"));
+        assert!(recorded[0].4.contains("\"ext-chat\""));
+        assert_eq!(recorded[1].0, "/v1/completions");
+        assert_eq!(recorded[1].1.as_deref(), Some("application/json"));
+        assert_eq!(recorded[1].2, vec!["Bearer secret-ext-key"]);
+
+        stop_external(&state, "ext-mock").await;
+        assert!(!state.mgr.is_running("ext-mock").await);
+        assert!(!crate::locks::lock_recover(&state.external_state).contains_key("ext-mock"));
+
+        router_task.abort();
+        up_task.abort();
     }
 }

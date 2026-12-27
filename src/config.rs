@@ -49,7 +49,15 @@ pub struct HardwareGate {
     pub min_compute_cap: f64,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineKind {
+    #[default]
+    Llama,
+    External,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
 #[serde(deny_unknown_fields)]
 pub struct EngineCfg {
     pub name: String,
@@ -61,11 +69,13 @@ pub struct EngineCfg {
     pub enabled: bool,
     #[serde(default)]
     pub models: Vec<ModelCfg>,
+    #[serde(default)]
     pub hardware_gate: Option<HardwareGate>,
     /// Env var tambahan buat spawn (mis. LLAMA_MTP_PREFILL_LEAN).
     #[serde(default)]
     pub env: HashMap<String, String>,
     /// File log stdout/stderr engine. None = null (gak ke-capture).
+    #[serde(default)]
     pub log: Option<String>,
     /// cwd buat spawn engine. None = cwd parent.
     #[serde(default)]
@@ -82,6 +92,41 @@ pub struct EngineCfg {
     /// Root folder CUDA runtime DLLs (cudart/cublas/gemm) — source pas update llama.cpp.
     #[serde(default)]
     pub cudart_root: Option<String>,
+    /// Engine kind: llama (default) or external.
+    #[serde(default)]
+    pub kind: EngineKind,
+    /// Run external engine with console semantics (skip stdin-EOF graceful stop).
+    #[serde(default)]
+    pub console: bool,
+    /// Readiness probe path for external engines (defaults to "/health").
+    #[serde(default)]
+    pub ready_path: Option<String>,
+    /// Readiness probe timeout in seconds.
+    #[serde(default)]
+    pub ready_timeout_s: Option<u64>,
+    /// Graceful stop timeout in seconds (defaults to 15).
+    #[serde(default)]
+    pub stop_timeout_s: Option<u64>,
+    /// Optional Bearer API key for external engine readiness/proxy requests.
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// Optional model ID advertised for external engines.
+    #[serde(default)]
+    pub model_id: Option<String>,
+}
+
+impl EngineCfg {
+    pub fn effective_ready_path(&self) -> &str {
+        self.ready_path.as_deref().unwrap_or("/health")
+    }
+
+    pub fn effective_stop_timeout_s(&self) -> u64 {
+        self.stop_timeout_s.unwrap_or(15)
+    }
+
+    pub fn effective_ready_timeout_s(&self, fallback: u64) -> u64 {
+        self.ready_timeout_s.unwrap_or(fallback)
+    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -97,9 +142,41 @@ pub struct Config {
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let s = std::fs::read_to_string(path)?;
-        let cfg: Self = toml::from_str(&s)?;
-        cfg.validate_ports()?;
+        let mut cfg: Self = toml::from_str(&s)?;
+        cfg.finalize_and_validate()?;
         Ok(cfg)
+    }
+
+    fn finalize_and_validate(&mut self) -> anyhow::Result<()> {
+        for e in &mut self.engines {
+            if e.kind == EngineKind::External && e.ready_path.is_none() {
+                e.ready_path = Some("/health".to_string());
+            }
+        }
+        self.validate_ports()?;
+        let mut seen_models: HashMap<&str, &str> = HashMap::new();
+        for e in &self.engines {
+            if e.ready_timeout_s == Some(0) {
+                anyhow::bail!("engine '{}' ready_timeout_s must be > 0", e.name);
+            }
+            if e.stop_timeout_s == Some(0) {
+                anyhow::bail!("engine '{}' stop_timeout_s must be > 0", e.name);
+            }
+            if !e.enabled {
+                continue;
+            }
+            if let Some(mid) = e.model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(prev) = seen_models.insert(mid, &e.name) {
+                    anyhow::bail!(
+                        "enabled engines '{}' and '{}' share model_id '{}'",
+                        prev,
+                        e.name,
+                        mid
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     fn validate_ports(&self) -> anyhow::Result<()> {
@@ -133,8 +210,8 @@ mod tests {
     use super::*;
 
     fn parse_and_validate(raw: &str) -> anyhow::Result<Config> {
-        let cfg: Config = toml::from_str(raw)?;
-        cfg.validate_ports()?;
+        let mut cfg: Config = toml::from_str(raw)?;
+        cfg.finalize_and_validate()?;
         Ok(cfg)
     }
 
@@ -215,5 +292,96 @@ enabled = false
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("engines.toml");
         let cfg = Config::load(&path).expect("repo engines.toml must parse with deny_unknown_fields and valid ports");
         assert!(!cfg.engines.is_empty());
+    }
+
+    #[test]
+    fn parses_external_engine_defaults() {
+        let raw = r#"
+[router]
+port = 8090
+[[engines]]
+name = "ext"
+kind = "external"
+cmd = "python.exe"
+port = 5000
+enabled = true
+"#;
+        let cfg = parse_and_validate(raw).expect("external engine config should parse");
+        let e = &cfg.engines[0];
+        assert_eq!(e.kind, EngineKind::External);
+        assert_eq!(e.ready_path.as_deref(), Some("/health"));
+        assert_eq!(e.effective_ready_path(), "/health");
+        assert_eq!(e.effective_stop_timeout_s(), 15);
+        assert_eq!(e.effective_ready_timeout_s(90), 90);
+        assert!(!e.console);
+        assert!(e.hardware_gate.is_none());
+        assert!(e.log.is_none());
+    }
+
+    #[test]
+    fn rejects_duplicate_model_id_across_enabled_engines() {
+        let raw = r#"
+[router]
+port = 8090
+[[engines]]
+name = "a"
+kind = "external"
+cmd = "a.exe"
+port = 5000
+enabled = true
+model_id = "shared-model"
+[[engines]]
+name = "b"
+kind = "external"
+cmd = "b.exe"
+port = 5001
+enabled = true
+model_id = "shared-model"
+"#;
+        let err = parse_and_validate(raw).unwrap_err().to_string();
+        assert!(err.contains("shared-model"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn rejects_zero_timeouts() {
+        let raw_ready = r#"
+[router]
+port = 8090
+[[engines]]
+name = "a"
+cmd = "a.exe"
+port = 5000
+ready_timeout_s = 0
+"#;
+        let err = parse_and_validate(raw_ready).unwrap_err().to_string();
+        assert!(err.contains("ready_timeout_s"), "unexpected err: {err}");
+
+        let raw_stop = r#"
+[router]
+port = 8090
+[[engines]]
+name = "a"
+cmd = "a.exe"
+port = 5000
+stop_timeout_s = 0
+"#;
+        let err = parse_and_validate(raw_stop).unwrap_err().to_string();
+        assert!(err.contains("stop_timeout_s"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn defaults_missing_kind_to_llama() {
+        let raw = r#"
+[router]
+port = 8090
+[[engines]]
+name = "legacy"
+cmd = "llama.exe"
+port = 9931
+enabled = true
+"#;
+        let cfg = parse_and_validate(raw).expect("legacy config should parse");
+        assert_eq!(cfg.engines[0].kind, EngineKind::Llama);
+        assert!(cfg.engines[0].ready_path.is_none());
     }
 }

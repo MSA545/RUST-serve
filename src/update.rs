@@ -35,6 +35,7 @@ pub async fn check_updates(state: Arc<AppState>) -> Vec<String> {
     let mut out = HashMap::new();
     let mut errs = Vec::new();
     for e in &state.cfg.engines {
+        if e.kind != crate::config::EngineKind::Llama { continue; }
         if !crate::router::effective_enabled(&state, e) { continue; }
         let Some(repo) = &e.repo else { continue };
         let eff_cmd = crate::router::effective_cmd(&state, e);
@@ -120,6 +121,7 @@ fn prepare_restart_cfg(state: &Arc<AppState>, template: &crate::config::EngineCf
 /// Jalanin update_cmd engine di background; output ke logs/<engine>-update.log; status via `updating`.
 pub async fn run_update(state: Arc<AppState>, name: String) {
     let Some(e) = state.cfg.engines.iter().find(|e| e.name == name) else { return };
+    if e.kind != crate::config::EngineKind::Llama { return; }
     let Some(cmd) = e.update_cmd.clone() else { return };
     let cfg_path = state.cfg_path.clone();
     // stop engine dulu: release lock .exe/.dll (Windows) biar update gak kena locked file
@@ -623,6 +625,9 @@ pub async fn run_llama_update(state: Arc<AppState>, name: String) -> Result<Stri
     let Some(e) = state.cfg.engines.iter().find(|e| e.name == name) else {
         return fail(format!("unknown engine '{}'", name));
     };
+    if e.kind != crate::config::EngineKind::Llama {
+        return fail(format!("engine '{}' is not a llama engine", name));
+    }
     let eff_cmd = crate::router::effective_cmd(&state, e);
     if eff_cmd.contains("CHANGE-ME") {
         return fail(format!("engine '{}' is not installed", name));
@@ -816,6 +821,65 @@ pub(crate) async fn wait_ready(client: &reqwest::Client, port: u16, timeout_s: u
     }
 }
 
+/// Poll `ready_path` (fallback once to `/v1/models` on 404) until ready or timeout.
+pub(crate) async fn wait_ready_external(
+    client: &reqwest::Client,
+    port: u16,
+    ready_path: &str,
+    timeout_s: u64,
+    api_key: Option<&str>,
+    mgr: &crate::engine::Manager,
+    engine_name: &str,
+) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_s);
+    let mut current_path = if ready_path.starts_with('/') {
+        ready_path.to_string()
+    } else {
+        format!("/{}", ready_path)
+    };
+    let mut fallback_used = false;
+    while Instant::now() < deadline {
+        if !mgr.is_running(engine_name).await {
+            return Err(format!("engine '{}' exited before becoming ready", engine_name));
+        }
+        let url = format!("http://127.0.0.1:{}{}", port, current_path);
+        let mut req = client.get(&url);
+        if let Some(k) = api_key {
+            if !k.is_empty() {
+                req = req.bearer_auth(k);
+            }
+        }
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    return Ok(());
+                }
+                if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+                    return Err(format!("engine '{}' ready probe failed: HTTP {}", engine_name, status));
+                }
+                if status == reqwest::StatusCode::NOT_FOUND {
+                    if !fallback_used && current_path != "/v1/models" {
+                        fallback_used = true;
+                        current_path = "/v1/models".to_string();
+                        continue;
+                    }
+                    return Err(format!("engine '{}' ready probe failed: HTTP 404 at {}", engine_name, current_path));
+                }
+                if status.is_server_error() {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
+                return Err(format!("engine '{}' ready probe failed: HTTP {}", engine_name, status));
+            }
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    }
+    Err(format!("engine '{}' ready probe timed out after {}s", engine_name, timeout_s))
+}
+
 /// diverifikasi crate `zip` saat entry dibaca sampai EOF.
 pub(crate) fn extract_zip_capped<R: std::io::Read + std::io::Seek>(
     reader: R,
@@ -920,4 +984,91 @@ mod tests {
         assert!(!dst.join("mtmd.dll").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    // --- wait_ready_external ---
+
+    async fn running_mgr() -> crate::engine::Manager {
+        let mgr = crate::engine::Manager::default();
+        let mut cfg = crate::config::EngineCfg::default();
+        cfg.name = "ext-test".to_string();
+        cfg.cmd = "cmd".to_string();
+        cfg.args = vec!["/C".into(), "ping -n 100 127.0.0.1 > nul".into()];
+        cfg.port = 1;
+        mgr.start(&cfg).await.unwrap();
+        mgr
+    }
+
+    async fn mock_server(
+        status: impl Fn(&str) -> u16 + Send + Sync + 'static,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf);
+                let path = text.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
+                let auth = text.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    (k.eq_ignore_ascii_case("authorization")).then(|| v.trim().to_string())
+                });
+                seen2.lock().unwrap().push((path.clone(), auth));
+                let code = status(&path);
+                let reason = match code { 200 => "OK", 401 => "Unauthorized", 404 => "Not Found", _ => "X" };
+                let _ = stream.write_all(format!("HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await;
+            }
+        });
+        (port, seen)
+    }
+
+    #[tokio::test]
+    async fn wait_ready_external_2xx_sends_bearer() {
+        let mgr = running_mgr().await;
+        let (port, seen) = mock_server(|_| 200).await;
+        let r = super::wait_ready_external(&reqwest::Client::new(), port, "/health", 5, Some("secret"), &mgr, "ext-test").await;
+        assert!(r.is_ok(), "{r:?}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "/health");
+        assert_eq!(seen[0].1.as_deref(), Some("Bearer secret"));
+    }
+
+    #[tokio::test]
+    async fn wait_ready_external_401_fails_fast() {
+        let mgr = running_mgr().await;
+        let (port, _) = mock_server(|_| 401).await;
+        let r = super::wait_ready_external(&reqwest::Client::new(), port, "/health", 5, None, &mgr, "ext-test").await;
+        assert!(r.is_err());
+    }
+
+    #[tokio::test]
+    async fn wait_ready_external_404_falls_back_once() {
+        let mgr = running_mgr().await;
+        let (port, seen) = mock_server(|p| if p == "/v1/models" { 200 } else { 404 }).await;
+        let r = super::wait_ready_external(&reqwest::Client::new(), port, "/health", 5, None, &mgr, "ext-test").await;
+        assert!(r.is_ok(), "{r:?}");
+        let paths: Vec<_> = seen.lock().unwrap().iter().map(|(p, _)| p.clone()).collect();
+        assert_eq!(paths, vec!["/health", "/v1/models"]);
+    }
+
+    #[tokio::test]
+    async fn wait_ready_external_double_404_fails_fast() {
+        let mgr = running_mgr().await;
+        let (port, seen) = mock_server(|_| 404).await;
+        let r = super::wait_ready_external(&reqwest::Client::new(), port, "/health", 5, None, &mgr, "ext-test").await;
+        assert!(r.is_err());
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
 }

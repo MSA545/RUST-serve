@@ -821,13 +821,26 @@ impl crate::ServeApp {
                     // Keep disabled engines visible so they can be re-installed / re-enabled.
                     let running = self.running.get(i).copied().unwrap_or(false);
                     let gated = self.is_gated(&e);
+                    let is_external = e.kind == config::EngineKind::External;
+                    let ext_status = if is_external {
+                        locks::lock_recover(&self.state.external_state).get(&e.name).copied()
+                    } else {
+                        None
+                    };
+                    let ext_transitioning = matches!(
+                        ext_status,
+                        Some(router::ExternalStatus::Starting) | Some(router::ExternalStatus::Stopping)
+                    );
+                    let ext_ready = matches!(ext_status, Some(router::ExternalStatus::Ready));
                     let is_updating = updating.contains(&e.name);
                     let avail_tag = if self.updates_checked { updates.get(&e.name) } else { None };
 
                     ui.add_space(12.0);
                     // Primary row: icon + name  ---  Start/Stop or Install
                     ui.horizontal(|ui| {
-                        let btn_lbl = if installed {
+                        let btn_lbl = if is_external {
+                            if ext_ready { "Stop" } else { "Start" }
+                        } else if installed {
                             if running { "Stop" } else { "Start" }
                         } else {
                             if is_updating { "Installing..." } else { "Install" }
@@ -839,7 +852,7 @@ impl crate::ServeApp {
                             .x
                             + ui.spacing().button_padding.x * 2.0
                             + 4.0;
-                        self.paint_engine_icon(ui, &e, 24.0, running);
+                        self.paint_engine_icon(ui, &e, 24.0, if is_external { ext_ready } else { running });
                         ui.add_space(4.0);
                         let left_w = (ui.available_width() - btn_w - ui.spacing().item_spacing.x).max(40.0);
                         ui.allocate_ui_with_layout(Vec2::new(left_w, 24.0), Layout::left_to_right(Align::Center), |ui| {
@@ -850,7 +863,38 @@ impl crate::ServeApp {
                         });
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if installed {
+                            if is_external {
+                                let (lbl, fill, col, border) = if ext_ready {
+                                    ("Stop", Color32::TRANSPARENT, DESTRUCTIVE, Color32::from_rgba_unmultiplied(212, 115, 108, 95))
+                                } else {
+                                    ("Start", SECONDARY, CYAN, Color32::from_rgba_unmultiplied(118, 179, 189, 85))
+                                };
+                                let b = ui.add_enabled(
+                                    installed && !ext_transitioning,
+                                    egui::Button::new(egui::RichText::new(lbl).size(11.0).color(col))
+                                        .fill(fill)
+                                        .stroke(Stroke::new(1.0_f32, border))
+                                        .corner_radius(4.0),
+                                );
+                                if b.clicked() {
+                                    let st = Arc::clone(&self.state);
+                                    let nm = e.name.clone();
+                                    if ext_ready {
+                                        self.push_log(format!("{}: stopping", nm));
+                                        self.rt.spawn(async move {
+                                            router::stop_external(&st, &nm).await;
+                                        });
+                                    } else {
+                                        let notice = Arc::clone(&self.serve_notice);
+                                        self.push_log(format!("{}: starting", nm));
+                                        self.rt.spawn(async move {
+                                            if let Err((_, err)) = router::start_external(&st, &nm).await {
+                                                *locks::lock_recover(&notice) = Some((format!("{}: start failed: {}", nm, err), true));
+                                            }
+                                        });
+                                    }
+                                }
+                            } else if installed {
                                 let (lbl, fill, col, border) = if running {
                                     (
                                         "Stop",
@@ -876,23 +920,23 @@ impl crate::ServeApp {
                                 if b.clicked() {
                                     if running {
                                         let drain_s = self.state.cfg.router.swap.drain_timeout_s;
-                                        self.rt.block_on(async {
-                                            let _swap = self.state.swap_lock.lock().await;
-                                            let _drain = crate::router::DrainGuard::enter(self.state.clone());
+                                        let st = Arc::clone(&self.state);
+                                        let nm = e.name.clone();
+                                        self.rt.spawn(async move {
+                                            let _swap = st.swap_lock.lock().await;
+                                            let _drain = crate::router::DrainGuard::enter(st.clone());
                                             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(drain_s);
-                                            while self.state.in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0
+                                            while st.in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0
                                                 && std::time::Instant::now() < deadline {
                                                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                                             }
-                                            self.state.mgr.stop(&e.name).await;
-                                        });
-                                        {
-                                            let mut active = locks::lock_recover(&self.state.active_model);
-                                            if active.as_ref().map(|(_, eng)| eng == &e.name).unwrap_or(false) {
+                                            st.mgr.stop(&nm).await;
+                                            let mut active = locks::lock_recover(&st.active_model);
+                                            if active.as_ref().map(|(_, eng)| eng == &nm).unwrap_or(false) {
                                                 *active = None;
                                             }
-                                        }
-                                        self.push_log(format!("{}: stopped", e.name));
+                                        });
+                                        self.push_log(format!("{}: stopping", e.name));
                                     } else {
                                         // Start goes through the same path as the
                                         // Models view so per-model custom args
@@ -977,12 +1021,12 @@ impl crate::ServeApp {
                         .size()
                         .x
                         + pad_x;
-                    let right_w = rm_w + upd_w + ui.spacing().item_spacing.x;
+                    let right_w = if is_external { 0.0 } else { rm_w + upd_w + ui.spacing().item_spacing.x };
                     let cur_ver = self.rt.block_on(self.state.versions.lock()).get(&e.name).cloned()
                         .or_else(|| e.version.clone())
                         .map(|version| short_engine_version(&version));
                     let active_pair = locks::lock_recover(&self.state.active_model).clone();
-                    let supported = if installed && !gated {
+                    let supported = if installed && !gated && !is_external {
                         self.supported_models_for(&e.name)
                     } else {
                         Vec::new()
@@ -999,7 +1043,19 @@ impl crate::ServeApp {
                         ui.add_space(34.0);
                         let left_w = (ui.available_width() - right_w - ui.spacing().item_spacing.x).max(30.0);
                         ui.allocate_ui_with_layout(Vec2::new(left_w, 20.0), Layout::left_to_right(Align::Center), |ui| {
-                            if installed {
+                            if is_external {
+                                let (badge_txt, badge_col) = match ext_status {
+                                    Some(router::ExternalStatus::Starting) => ("Starting…", CYAN_SUB),
+                                    Some(router::ExternalStatus::Ready) => ("Ready", CYAN_SUB),
+                                    Some(router::ExternalStatus::Stopping) => ("Stopping…", CYAN_SUB),
+                                    None => ("Stopped", MUTED),
+                                };
+                                let line = match &e.model_id {
+                                    Some(m) if ext_ready => format!("{badge_txt} · {m}"),
+                                    _ => badge_txt.to_string(),
+                                };
+                                ui.add(egui::Label::new(egui::RichText::new(line).size(11.0).monospace().color(badge_col)).truncate());
+                            } else if installed {
                                 let line = match (cur_ver.as_deref(), subtitle.is_empty()) {
                                     (Some(v), false) => format!("{v} · {subtitle}"),
                                     (Some(v), true) => v.to_string(),
@@ -1037,6 +1093,7 @@ impl crate::ServeApp {
                                 );
                             }
                         });
+                        if !is_external {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let rm_col = if confirming { DESTRUCTIVE } else { MUTED };
                             let rm_btn = ui.add(
@@ -1090,7 +1147,9 @@ impl crate::ServeApp {
                                 }
                             }
                         });
+                        }
                     });
+                    if !is_external {
                     let det_open = !self.collapsed_engines.contains(&e.name);
                     {
                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::click());
@@ -1181,6 +1240,7 @@ impl crate::ServeApp {
                                 }
                                 self.cudart_bar(ui, &e.name, e.cudart_root.as_deref());
                             });
+                    }
                     }
                     ui.add_space(12.0);
                     hairline(ui, 0.0);

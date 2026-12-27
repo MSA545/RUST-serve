@@ -62,6 +62,7 @@ fn candidate_roots(cfg: &Config, exe_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for e in &cfg.engines {
+        if e.kind != crate::config::EngineKind::Llama { continue; }
         if e.cmd.trim().is_empty() || e.cmd.contains("CHANGE-ME") {
             continue;
         }
@@ -101,7 +102,7 @@ fn folder_matches(engine_name: &str, dir_name: &str) -> bool {
 }
 
 fn engine_eligible(e: &EngineCfg) -> bool {
-    e.enabled || e.cmd.contains("CHANGE-ME")
+    e.kind == crate::config::EngineKind::Llama && (e.enabled || e.cmd.contains("CHANGE-ME"))
 }
 
 fn current_cuda_tier(e: &EngineCfg, cur_is_placeholder: bool) -> Option<(u32, u32)> {
@@ -142,9 +143,9 @@ pub fn discover_engines(
     let mut probe_cache = crate::probe::ProbeCache::new();
     let roots = candidate_roots(cfg, exe_dir);
 
-    // Same-dir exclusivity: folders claimed by engines with a real cmd.
     let mut claimed_dirs: HashMap<String, String> = HashMap::new();
     for e in &cfg.engines {
+        if e.kind != crate::config::EngineKind::Llama { continue; }
         if e.cmd.trim().is_empty() || e.cmd.contains("CHANGE-ME") {
             continue;
         }
@@ -159,6 +160,9 @@ pub fn discover_engines(
     let mut probed_versions: HashMap<String, String> = HashMap::new();
 
     for e in &mut cfg.engines {
+        if e.kind != crate::config::EngineKind::Llama {
+            continue;
+        }
         if !engine_eligible(e) {
             continue;
         }
@@ -299,9 +303,15 @@ mod tests {
             version: None,
             update_cmd: None,
             cudart_root: None,
+            kind: crate::config::EngineKind::Llama,
+            console: false,
+            ready_path: None,
+            ready_timeout_s: None,
+            stop_timeout_s: None,
+            api_key: None,
+            model_id: None,
         }
     }
-
     #[test]
     fn folder_pattern_official() {
         assert!(folder_matches("llama-official", "llama-b13683-bin-win-cuda-13.5-x64"));
@@ -398,5 +408,12 @@ mod tests {
             strip_verbatim(PathBuf::from(r"C:\llama\llama")),
             PathBuf::from(r"C:\llama\llama")
         );
+    }
+
+    #[test]
+    fn external_engine_not_eligible_for_discovery() {
+        let mut e = engine("maya", "C:\\maya\\maya.exe", true);
+        e.kind = crate::config::EngineKind::External;
+        assert!(!engine_eligible(&e));
     }
 }

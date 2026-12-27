@@ -555,15 +555,7 @@ mod tests {
             args: args.into_iter().map(String::from).collect(),
             port: 9931,
             enabled: true,
-            models: Vec::new(),
-            hardware_gate: None,
-            env: HashMap::new(),
-            log: None,
-            cwd: None,
-            repo: None,
-            version: None,
-            update_cmd: None,
-            cudart_root: None,
+            ..Default::default()
         }
     }
 

@@ -4,6 +4,7 @@ mod custom_args;
 mod detect;
 mod discover;
 mod engine;
+mod job;
 mod locks;
 mod memcap;
 mod probe;
@@ -145,6 +146,7 @@ impl ServeApp {
             if state.cfg.router.auto_swap { "auto-swap, best-effort drain" } else { "co-serving" }
         ));
         let engine_custom_args = locks::read_recover(&state.custom_args).clone();
+        let engine_count = state.cfg.engines.len();
 
         let mut app = Self {
             state,
@@ -152,7 +154,7 @@ impl ServeApp {
             sys,
             rt,
             last_refresh: Instant::now() - Duration::from_secs(2),
-            running: Vec::new(),
+            running: vec![false; engine_count],
             vram,
             vram_hist: VecDeque::from(vec![vram_pct; 12]),
             ram_hist: VecDeque::from(vec![ram_pct; 12]),
@@ -198,6 +200,9 @@ impl ServeApp {
             return false;
         }
         let cmd = router::effective_cmd(&self.state, e);
+        // External engines have no installable binary: a configured,
+        // enabled cmd is enough to show Start/Stop. Update/Remove/Models/
+        // Custom Args are gated on EngineKind::Llama in the UI.
         !cmd.is_empty() && !cmd.contains("CHANGE-ME")
     }
 
@@ -398,6 +403,7 @@ impl ServeApp {
     pub(crate) fn stop_all_engines(&mut self) {
         self.rt.block_on(self.state.mgr.stop_all());
         *locks::lock_recover(&self.state.active_model) = None;
+        locks::lock_recover(&self.state.external_state).clear();
     }
 }
 
@@ -448,6 +454,9 @@ impl eframe::App for ServeApp {
                 .map(|e| self.rt.block_on(self.state.mgr.is_running(&e.name)))
                 .collect();
             self.running = running;
+            // Prune only Ready externals whose process died; Starting /
+            // Stopping are never cleared here.
+            self.rt.block_on(crate::router::prune_dead_ready_externals(&self.state));
             if !self.serving_busy.load(Ordering::Relaxed) {
                 let mut active = locks::lock_recover(&self.state.active_model);
                 if let Some((_, eng_name)) = active.as_ref() {
@@ -1201,6 +1210,7 @@ fn main() -> anyhow::Result<()> {
         tps_hist: std::sync::Mutex::new(router::TpsHistory::default()),
         tps_last_meta: std::sync::Mutex::new(None),
         tps_live: std::sync::Mutex::new(router::LiveSlotState::default()),
+        external_state: std::sync::Mutex::new(HashMap::new()),
     });
     let app = router::router(Arc::clone(&state));
     let addr = format!("127.0.0.1:{}", state.cfg.router.port);
@@ -1362,6 +1372,7 @@ use crate::scan::{build_scanned_catalog, scan_discovered, DiscModel};
             version: None,
             update_cmd: None,
             cudart_root: None,
+            ..Default::default()
         };
         let official = config::EngineCfg {
             name: "llama-official".into(),
@@ -1445,6 +1456,7 @@ use crate::scan::{build_scanned_catalog, scan_discovered, DiscModel};
             preferred: std::sync::Mutex::new(HashMap::new()),
             last_served: std::sync::Mutex::new(HashMap::new()),
             custom_args: std::sync::RwLock::new(HashMap::new()),
+            external_state: std::sync::Mutex::new(HashMap::new()),
             tps_hist: std::sync::Mutex::new(router::TpsHistory::default()),
             tps_last_meta: std::sync::Mutex::new(None),
             tps_live: std::sync::Mutex::new(router::LiveSlotState::default()),
