@@ -52,23 +52,37 @@ fn preflight_cmd(cfg: &EngineCfg) -> Result<()> {
 /// `default_cwd` is only used by `build_command` when `cfg.cwd` is `None`.
 fn resolve_program_and_args(cfg: &EngineCfg) -> (String, Vec<String>, Option<PathBuf>) {
     let lower = cfg.cmd.to_ascii_lowercase();
-    let parent = |p: &Path| p.parent().filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf);
+    let abs_parent = |p: &Path| {
+        if p.is_absolute() {
+            p.parent().filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf)
+        } else {
+            None
+        }
+    };
     if lower.ends_with(".bat") || lower.ends_with(".cmd") {
         let mut args = vec!["/c".to_string(), cfg.cmd.clone()];
         args.extend(cfg.args.iter().cloned());
-        return ("cmd.exe".to_string(), args, parent(Path::new(&cfg.cmd)));
+        return ("cmd.exe".to_string(), args, abs_parent(Path::new(&cfg.cmd)));
     }
     if lower.ends_with(".py") {
-        let script_parent = parent(Path::new(&cfg.cmd));
-        let mut bases: Vec<&Path> = Vec::new();
-        if let Some(d) = script_parent.as_deref() {
+        let script_parent = Path::new(&cfg.cmd)
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        let mut bases: Vec<PathBuf> = Vec::new();
+        if let Some(d) = script_parent {
+            if Path::new(&cfg.cmd).is_relative() {
+                if let Some(cwd) = cfg.cwd.as_deref() {
+                    bases.push(Path::new(cwd).join(&d));
+                }
+            }
             bases.push(d);
         }
         if let Some(cwd) = cfg.cwd.as_deref() {
-            bases.push(Path::new(cwd));
+            bases.push(PathBuf::from(cwd));
         }
         let program = bases
-            .into_iter()
+            .iter()
             .find_map(|b| {
                 ["venv", ".venv"]
                     .into_iter()
@@ -79,15 +93,32 @@ fn resolve_program_and_args(cfg: &EngineCfg) -> (String, Vec<String>, Option<Pat
             .unwrap_or_else(|| "python".to_string());
         let mut args = vec![cfg.cmd.clone()];
         args.extend(cfg.args.iter().cloned());
-        return (program, args, parent(Path::new(&cfg.cmd)));
+        return (program, args, abs_parent(Path::new(&cfg.cmd)));
     }
     (cfg.cmd.clone(), cfg.args.clone(), None)
+}
+
+fn quote_cmd_arg(s: &str) -> String {
+    if !s.is_empty() && !s.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"' | b'&' | b'<' | b'>' | b'(' | b')' | b'@' | b'^' | b'|')) {
+        return s.to_string();
+    }
+    format!("\"{}\"", s.replace('"', "\"\""))
 }
 
 fn build_command(cfg: &EngineCfg) -> Result<Command> {
     let (program, args, default_cwd) = resolve_program_and_args(cfg);
     let mut c = Command::new(&program);
-    c.args(&args);
+    if program.eq_ignore_ascii_case("cmd.exe") && args.first().map(String::as_str) == Some("/c") {
+        let inner = args[1..]
+            .iter()
+            .map(|a| quote_cmd_arg(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        c.args(["/d", "/s", "/c"]);
+        c.raw_arg(format!("\"{inner}\""));
+    } else {
+        c.args(&args);
+    }
     if let Some(cwd) = &cfg.cwd {
         c.current_dir(cwd);
     } else if let Some(d) = default_cwd {
@@ -105,7 +136,13 @@ fn build_command(cfg: &EngineCfg) -> Result<Command> {
         // llama.exe serve (build 13689+) is a loader that hands the model to the
         // background service and exits on stdin EOF; Stdio::null() would make it
         // drop the model immediately. Piped stdin keeps it alive until kill().
-        c.stdin(Stdio::piped());
+        // Headless external scripts (e.g. .bat with `pause`) use Stdio::null() so
+        // they fail fast instead of hanging until ready_timeout_s.
+        if cfg.kind == EngineKind::Llama {
+            c.stdin(Stdio::piped());
+        } else {
+            c.stdin(Stdio::null());
+        }
         c.creation_flags(CREATE_NO_WINDOW);
         match &cfg.log {
             Some(p) => {
@@ -131,7 +168,12 @@ impl Manager {
         let old_cfg = self.stop_returning_cfg(&cfg.name).await;
         match spawn_entry(cfg) {
             Ok(entry) => {
-                self.procs.lock().await.insert(cfg.name.clone(), entry);
+                if let Some(mut displaced) = self.procs.lock().await.insert(cfg.name.clone(), entry) {
+                    if let Some(ref j) = displaced.job {
+                        j.terminate();
+                    }
+                    let _ = displaced.child.kill();
+                }
                 Ok(())
             }
             Err(e) => self.rollback_error(&cfg.name, old_cfg, e).await,

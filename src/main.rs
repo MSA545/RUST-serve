@@ -215,7 +215,7 @@ impl ServeApp {
         // External engines have no installable binary: a configured,
         // enabled cmd is enough to show Start/Stop. Update/Remove/Models/
         // Custom Args are gated on EngineKind::Llama in the UI.
-        !cmd.is_empty() && !cmd.contains("CHANGE-ME")
+        !cmd.trim().is_empty() && !cmd.contains("CHANGE-ME")
     }
 
     fn is_gated(&self, e: &config::EngineCfg) -> bool {

@@ -218,18 +218,25 @@ fn detect_starter(name: &str, dir: &Path) -> Option<(PathBuf, Vec<String>)> {
 fn find_preset_dir(preset: &ExternalPreset, roots: &[PathBuf]) -> Option<(PathBuf, PathBuf, Vec<String>)> {
     for root in roots {
         let Ok(entries) = std::fs::read_dir(root) else { continue };
+        let mut best: Option<(usize, PathBuf, PathBuf, Vec<String>)> = None;
         for entry in entries.flatten() {
             let path = entry.path();
             if !path.is_dir() {
                 continue;
             }
             let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-            if !preset.dirs.iter().any(|d| d.eq_ignore_ascii_case(dir_name)) {
+            let Some(rank) = preset.dirs.iter().position(|d| d.eq_ignore_ascii_case(dir_name)) else {
+                continue;
+            };
+            if best.as_ref().is_some_and(|(r, _, _, _)| *r <= rank) {
                 continue;
             }
             if let Some((cmd, args)) = detect_starter(preset.name, &path) {
-                return Some((path, cmd, args));
+                best = Some((rank, path, cmd, args));
             }
+        }
+        if let Some((_, path, cmd, args)) = best {
+            return Some((path, cmd, args));
         }
     }
     None
@@ -320,13 +327,18 @@ pub fn discover_engines(
         }
     }
 
+    let mut used_ports: HashSet<u16> = HashSet::new();
+    used_ports.insert(cfg.router.port);
+    for e in &cfg.engines {
+        if e.enabled {
+            used_ports.insert(e.port);
+        }
+    }
+
     let mut adopted_cmds: HashMap<String, String> = HashMap::new();
     let mut probed_versions: HashMap<String, String> = HashMap::new();
 
     for e in &mut cfg.engines {
-        if e.kind != crate::config::EngineKind::Llama {
-            continue;
-        }
         if !engine_eligible(e) {
             continue;
         }
@@ -406,9 +418,20 @@ pub fn discover_engines(
             if let Some(cwd) = &new_cwd {
                 e.cwd = Some(cwd.clone());
             }
-            if was_change_me && !e.enabled {
-                e.enabled = true;
-            }
+            let enable_now = if was_change_me && !e.enabled {
+                if used_ports.insert(e.port) {
+                    e.enabled = true;
+                    true
+                } else {
+                    eprintln!(
+                        "discover: {} rescued cmd but port {} collides with router/enabled engine; keeping enabled=false",
+                        e.name, e.port
+                    );
+                    false
+                }
+            } else {
+                false
+            };
             let mut fields: Vec<(&str, toml::Value)> = vec![
                 ("cmd", toml::Value::String(new_cmd.clone())),
                 ("version", toml::Value::String(new_ver.clone())),
@@ -416,7 +439,7 @@ pub fn discover_engines(
             if let Some(cwd) = new_cwd {
                 fields.push(("cwd", toml::Value::String(cwd)));
             }
-            if was_change_me {
+            if enable_now {
                 fields.push(("enabled", toml::Value::Boolean(true)));
             }
             if let Err(err) = crate::toml_edit::set_toml_fields(cfg_path, &e.name, &fields) {

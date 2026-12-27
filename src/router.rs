@@ -295,6 +295,39 @@ fn ready_external(state: &AppState, name: &str) -> bool {
     external_status(state, name) == Some(ExternalStatus::Ready)
 }
 
+struct ExternalTransitionGuard {
+    state: Arc<AppState>,
+    name: String,
+    armed: bool,
+}
+
+impl ExternalTransitionGuard {
+    fn new(state: &Arc<AppState>, name: &str) -> Self {
+        Self {
+            state: Arc::clone(state),
+            name: name.to_string(),
+            armed: true,
+        }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ExternalTransitionGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut map = crate::locks::lock_recover(&self.state.external_state);
+            if matches!(
+                map.get(&self.name),
+                Some(ExternalStatus::Starting) | Some(ExternalStatus::Stopping)
+            ) {
+                map.remove(&self.name);
+            }
+        }
+    }
+}
+
 pub async fn start_external(state: &Arc<AppState>, engine_name: &str) -> Result<(), (StatusCode, String)> {
     let Some(eng_cfg) = state.cfg.engines.iter().find(|e| e.name == engine_name).cloned() else {
         return Err((StatusCode::NOT_FOUND, format!("unknown engine '{engine_name}'")));
@@ -305,9 +338,21 @@ pub async fn start_external(state: &Arc<AppState>, engine_name: &str) -> Result<
     if !effective_enabled(state, &eng_cfg) {
         return Err((StatusCode::BAD_REQUEST, format!("engine '{engine_name}' is disabled")));
     }
+    {
+        let mut map = crate::locks::lock_recover(&state.external_state);
+        if matches!(
+            map.get(engine_name),
+            Some(ExternalStatus::Starting) | Some(ExternalStatus::Stopping)
+        ) {
+            return Err((StatusCode::CONFLICT, format!("engine '{engine_name}' is already transitioning")));
+        }
+        map.insert(engine_name.to_string(), ExternalStatus::Starting);
+    }
+    let mut guard = ExternalTransitionGuard::new(state, engine_name);
     let _swap = state.swap_lock.lock().await;
     set_external_status(state, engine_name, ExternalStatus::Starting);
     if state.cfg.router.auto_swap {
+        clear_external_state(state, Some(engine_name));
         let _drain = DrainGuard::enter(Arc::clone(state));
         let deadline = Instant::now() + Duration::from_secs(state.cfg.router.swap.drain_timeout_s);
         while state.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
@@ -315,14 +360,18 @@ pub async fn start_external(state: &Arc<AppState>, engine_name: &str) -> Result<
         }
         state.mgr.stop_all_except(Some(engine_name)).await;
         *crate::locks::lock_recover(&state.active_model) = None;
-        clear_external_state(state, Some(engine_name));
-        set_external_status(state, engine_name, ExternalStatus::Starting);
     }
     if state.mgr.is_running(engine_name).await {
+        if !state.cfg.router.auto_swap {
+            let _drain = DrainGuard::enter(Arc::clone(state));
+            let deadline = Instant::now() + Duration::from_secs(state.cfg.router.swap.drain_timeout_s);
+            while state.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
         state.mgr.stop(engine_name).await;
     }
     if let Err(e) = state.mgr.start(&eng_cfg).await {
-        crate::locks::lock_recover(&state.external_state).remove(engine_name);
         return Err((StatusCode::BAD_GATEWAY, format!("engine start failed: {e}")));
     }
     let timeout = eng_cfg.effective_ready_timeout_s(state.cfg.router.swap.swap_timeout_s);
@@ -339,17 +388,25 @@ pub async fn start_external(state: &Arc<AppState>, engine_name: &str) -> Result<
     {
         Ok(()) => {
             set_external_status(state, engine_name, ExternalStatus::Ready);
+            guard.disarm();
             Ok(())
         }
         Err(msg) => {
             state.mgr.stop(engine_name).await;
-            crate::locks::lock_recover(&state.external_state).remove(engine_name);
             Err((StatusCode::BAD_GATEWAY, msg))
         }
     }
 }
 
 pub async fn stop_external(state: &Arc<AppState>, engine_name: &str) {
+    {
+        let mut map = crate::locks::lock_recover(&state.external_state);
+        if matches!(map.get(engine_name), Some(ExternalStatus::Stopping)) {
+            return;
+        }
+        map.insert(engine_name.to_string(), ExternalStatus::Stopping);
+    }
+    let _guard = ExternalTransitionGuard::new(state, engine_name);
     let _swap = state.swap_lock.lock().await;
     set_external_status(state, engine_name, ExternalStatus::Stopping);
     {
@@ -360,7 +417,6 @@ pub async fn stop_external(state: &Arc<AppState>, engine_name: &str) {
         }
     }
     state.mgr.stop(engine_name).await;
-    crate::locks::lock_recover(&state.external_state).remove(engine_name);
 }
 
 pub const TPS_HISTORY_CAP: usize = 60;
@@ -1417,8 +1473,8 @@ pub async fn spawn_and_wait(
         }
     }
     if state.cfg.router.auto_swap {
-        state.mgr.stop_all_except(Some(&engine.name)).await;
         clear_external_state(state, None);
+        state.mgr.stop_all_except(Some(&engine.name)).await;
     }
     let mut spawn_cfg = effective_engine_cfg(state, engine);
     spawn_cfg.args = effective;
@@ -1605,8 +1661,23 @@ async fn proxy_external(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let guard = FlightGuard::acquire(state.clone());
-    if !state.mgr.is_running(&eng.name).await {
+    let guard = loop {
+        while state.draining.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let g = FlightGuard::acquire(state.clone());
+        if state.draining.load(Ordering::SeqCst) {
+            drop(g);
+            continue;
+        }
+        break g;
+    };
+    if !ready_external(state, &eng.name) || !state.mgr.is_running(&eng.name).await {
+        let mut map = crate::locks::lock_recover(&state.external_state);
+        if map.get(&eng.name) == Some(&ExternalStatus::Ready) {
+            map.remove(&eng.name);
+        }
+        drop(map);
         drop(guard);
         return (StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("external engine '{}' is not running", eng.name) }))).into_response();
     }
@@ -1676,8 +1747,6 @@ async fn passthrough_v1(State(s): State<Shared>, req: Request) -> Response {
         _ => (StatusCode::BAD_REQUEST, Json(json!({ "error": "multiple ready external engines; specify model" }))).into_response(),
     }
 }
-
-/// Extract zip ke dir target (zip-slip guard), streaming langsung ke disk.
 /// Cap per entry melindungi dari zip bomb; metadata `size` dicek dulu, lalu
 /// `take(cap + 1)` memaksa enforcement walau metadata bohong. CRC32 zip
 

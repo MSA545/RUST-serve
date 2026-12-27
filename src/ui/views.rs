@@ -733,14 +733,14 @@ impl crate::ServeApp {
             for (key, raw) in profiles {
                 if key != "*" {
                     let p = custom_args::parse_custom_args(raw);
-                    if p.error.is_none() && custom_args::custom_args_have_model_arg(&p.tokens) {
+                    if p.error.is_none() && custom_args::extract_model_value(&p.tokens).is_some() {
                         return Some(key.clone());
                     }
                 }
             }
             if let Some(raw) = profiles.get("*") {
                 let p = custom_args::parse_custom_args(raw);
-                if p.error.is_none() && custom_args::custom_args_have_model_arg(&p.tokens) {
+                if p.error.is_none() && custom_args::extract_model_value(&p.tokens).is_some() {
                     if let Some(mid) = p.target() {
                         return Some(mid);
                     }
@@ -879,8 +879,9 @@ impl crate::ServeApp {
                     ui.add_space(12.0);
                     // Primary row: icon + name  ---  Start/Stop or Install
                     ui.horizontal(|ui| {
+                        let ext_show_stop = ext_ready || matches!(ext_status, Some(router::ExternalStatus::Stopping));
                         let btn_lbl = if is_external {
-                            if ext_ready { "Stop" } else { "Start" }
+                            if ext_show_stop { "Stop" } else { "Start" }
                         } else if installed {
                             if running { "Stop" } else { "Start" }
                         } else {
@@ -907,7 +908,7 @@ impl crate::ServeApp {
                             if is_external {
                                 let (lbl, fill, col, border) = if !installed {
                                     ("Start", Color32::TRANSPARENT, MUTED, BORDER)
-                                } else if ext_ready {
+                                } else if ext_show_stop {
                                     ("Stop", Color32::TRANSPARENT, DESTRUCTIVE, Color32::from_rgba_unmultiplied(212, 115, 108, 95))
                                 } else {
                                     ("Start", SECONDARY, CYAN, Color32::from_rgba_unmultiplied(118, 179, 189, 85))
@@ -931,8 +932,13 @@ impl crate::ServeApp {
                                         let notice = Arc::clone(&self.serve_notice);
                                         self.push_log(format!("{}: starting", nm));
                                         self.rt.spawn(async move {
-                                            if let Err((_, err)) = router::start_external(&st, &nm).await {
-                                                *locks::lock_recover(&notice) = Some((format!("{}: start failed: {}", nm, err), true, true));
+                                            match router::start_external(&st, &nm).await {
+                                                Ok(()) => {
+                                                    *locks::lock_recover(&notice) = Some((format!("{}: ready", nm), false, true));
+                                                }
+                                                Err((_, err)) => {
+                                                    *locks::lock_recover(&notice) = Some((format!("{}: start failed: {}", nm, err), true, true));
+                                                }
                                             }
                                         });
                                     }
@@ -954,7 +960,7 @@ impl crate::ServeApp {
                                     )
                                 };
                                 let b = ui.add_enabled(
-                                    !is_updating,
+                                    !is_updating && (running || !self.serving_busy.load(Ordering::Relaxed)),
                                     egui::Button::new(egui::RichText::new(lbl).size(11.0).color(col))
                                         .fill(fill)
                                         .stroke(Stroke::new(1.0_f32, border))
@@ -990,18 +996,12 @@ impl crate::ServeApp {
                                         match model_id {
                                             Some(mid) => {
                                                 let raw_path = self.start_path_for(&e, &mid);
-                                                self.push_log(format!(
-                                                    "{}: start -> serving {}",
-                                                    e.name, mid
-                                                ));
                                                 self.serve_model_on_engine(e.clone(), mid, raw_path);
                                             }
                                             None => {
-                                                *locks::lock_recover(&self.serve_notice) = Some((
-                                                    format!("{}: no model to serve — pick one in Models", e.name),
-                                                    true,
-                                                    false,
-                                                ));
+                                                let msg = format!("{}: no model to serve — pick one in Models", e.name);
+                                                self.engines_foot_flash = Some((msg.clone(), true, Instant::now()));
+                                                self.push_log(msg);
                                             }
                                         }
                                     }
