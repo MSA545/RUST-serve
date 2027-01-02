@@ -1,4 +1,6 @@
 #![windows_subsystem = "windows"]
+mod admin;
+mod audit;
 mod config;
 mod custom_args;
 mod detect;
@@ -1161,9 +1163,123 @@ fn apply_matte_theme(ctx: &egui::Context) {
     ctx.set_visuals(v);
 }
 
+#[cfg(windows)]
+fn attach_parent_console() {
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console() {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CliArgs {
+    headless: bool,
+    config_path: Option<PathBuf>,
+    port: Option<u16>,
+    audit_log: Option<PathBuf>,
+    admin: Option<bool>,
+    show_version: bool,
+}
+
+const CLI_USAGE: &str =
+    "Usage: rust-serve [--headless] [--config <path>] [--port <u16>] [--audit-log <path>] [--admin|--no-admin] [--version] [config-path]";
+
+fn next_flag_value(
+    flag: &str,
+    inline: Option<String>,
+    it: &mut impl Iterator<Item = String>,
+) -> Result<String, String> {
+    match inline {
+        Some(v) if !v.is_empty() => Ok(v),
+        Some(_) => Err(format!("missing value for {flag}")),
+        None => it.next().ok_or_else(|| format!("missing value for {flag}")),
+    }
+}
+
+fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<CliArgs, String> {
+    let mut cli = CliArgs::default();
+    let mut it = args.into_iter().peekable();
+    while let Some(arg) = it.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
+        };
+        match flag.as_str() {
+            "--headless" => {
+                if inline.is_some() {
+                    return Err("flag --headless takes no value".to_string());
+                }
+                cli.headless = true;
+            }
+            "--admin" => {
+                if inline.is_some() {
+                    return Err("flag --admin takes no value".to_string());
+                }
+                cli.admin = Some(true);
+            }
+            "--no-admin" => {
+                if inline.is_some() {
+                    return Err("flag --no-admin takes no value".to_string());
+                }
+                cli.admin = Some(false);
+            }
+            "--version" | "-V" => {
+                if inline.is_some() {
+                    return Err(format!("flag {flag} takes no value"));
+                }
+                cli.show_version = true;
+            }
+            "--config" => {
+                cli.config_path = Some(PathBuf::from(next_flag_value(&flag, inline, &mut it)?));
+            }
+            "--port" => {
+                let raw = next_flag_value(&flag, inline, &mut it)?;
+                cli.port = Some(
+                    raw.parse::<u16>()
+                        .map_err(|_| format!("invalid --port value: {raw}"))?,
+                );
+            }
+            "--audit-log" => {
+                cli.audit_log = Some(PathBuf::from(next_flag_value(&flag, inline, &mut it)?));
+            }
+            _ if flag.starts_with('-') => return Err(format!("unknown flag: {flag}")),
+            _ => {
+                if cli.config_path.is_some() {
+                    return Err(format!("duplicate config path: {arg}"));
+                }
+                cli.config_path = Some(PathBuf::from(arg));
+            }
+        }
+    }
+    Ok(cli)
+}
+
 fn main() -> anyhow::Result<()> {
-    let path = match std::env::args().nth(1) {
-        Some(p) => p,
+    let cli = match parse_cli_args(std::env::args().skip(1)) {
+        Ok(c) => c,
+        Err(msg) => {
+            attach_parent_console();
+            eprintln!("serve-win: {msg}");
+            eprintln!("{CLI_USAGE}");
+            std::process::exit(2);
+        }
+    };
+    if cli.show_version {
+        attach_parent_console();
+        println!("rust-serve {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if cli.headless {
+        attach_parent_console();
+    }
+    let path = match cli.config_path {
+        Some(p) => p.to_string_lossy().into_owned(),
         None => {
             let mut cand: Option<PathBuf> = None;
             if Path::new("engines.toml").exists() {
@@ -1187,6 +1303,10 @@ fn main() -> anyhow::Result<()> {
     let mut cfg = match config::Config::load(Path::new(&path)) {
         Ok(c) => c,
         Err(err) => {
+            if cli.headless {
+                eprintln!("serve-win: failed to load config '{}': {}", path, err);
+                return Err(err.into());
+            }
             let _ = rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Error)
                 .set_title("RUST-SERVE — Config Error")
@@ -1195,6 +1315,26 @@ fn main() -> anyhow::Result<()> {
             return Err(err.into());
         }
     };
+    if let Some(p) = cli.port {
+        cfg.router.port = p;
+        if let Err(err) = cfg.validate_ports() {
+            if cli.headless {
+                eprintln!("serve-win: invalid config '{}': {}", path, err);
+                return Err(err.into());
+            }
+            let _ = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("RUST-SERVE — Config Error")
+                .set_description(format!("Failed to validate config '{}':\n{}", path, err))
+                .show();
+            return Err(err.into());
+        }
+    }
+    if let Some(p) = cli.audit_log {
+        cfg.router.audit.enabled = true;
+        cfg.router.audit.path = p.to_string_lossy().into_owned();
+    }
+    let admin_enabled = cli.admin.unwrap_or(cfg.router.admin_api || cli.headless);
 
     let exe_dir = std::env::current_exe()
         .ok()
@@ -1223,6 +1363,22 @@ fn main() -> anyhow::Result<()> {
             HashMap::new()
         }
     };
+
+    let rt = tokio::runtime::Runtime::new()?;
+    let vram_shared = Arc::new(std::sync::Mutex::new(None));
+    let (audit_tx, audit_handle) = if cfg.router.audit.enabled {
+        let (tx, handle) = rt.block_on(async {
+            audit::spawn_audit_writer(
+                PathBuf::from(&cfg.router.audit.path),
+                cfg.router.audit.rotate_mb,
+            )
+        });
+        (Some(tx), Some(handle))
+    } else {
+        (None, None)
+    };
+    let idle_stop_s = cfg.router.governance.idle_stop_s;
+    let max_in_flight = cfg.router.governance.max_in_flight;
     let state = Arc::new(router::AppState {
         cfg,
         http: router::http_client(),
@@ -1248,11 +1404,21 @@ fn main() -> anyhow::Result<()> {
         tps_last_meta: std::sync::Mutex::new(None),
         tps_live: std::sync::Mutex::new(router::LiveSlotState::default()),
         external_state: std::sync::Mutex::new(HashMap::new()),
+        audit_tx,
+        audit_dropped: std::sync::atomic::AtomicU64::new(0),
+        audit_ring: std::sync::Mutex::new(VecDeque::new()),
+        last_activity: std::sync::Mutex::new(Instant::now()),
+        started_at: Instant::now(),
+        headless: cli.headless,
+        admin_enabled,
+        vram: Arc::clone(&vram_shared),
     });
+    if cli.headless {
+        register_headless_scanned_models(&state);
+    }
     let app = router::router(Arc::clone(&state));
     let addr = format!("127.0.0.1:{}", state.cfg.router.port);
 
-    let rt = tokio::runtime::Runtime::new()?;
     let listener = rt.block_on(tokio::net::TcpListener::bind(&addr))?;
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let poller_rx = shutdown_tx.subscribe();
@@ -1265,10 +1431,15 @@ fn main() -> anyhow::Result<()> {
         Ok::<_, anyhow::Error>(())
     });
     let mut slots_poller = rt.spawn(router::run_slots_poller(Arc::clone(&state), poller_rx));
+    let mut idle_watcher = if idle_stop_s > 0 {
+        Some(rt.spawn(router::run_idle_stop_watcher(
+            Arc::clone(&state),
+            shutdown_tx.subscribe(),
+        )))
+    } else {
+        None
+    };
 
-    let gui_state = Arc::clone(&state);
-    let rt_handle = rt.handle().clone();
-    let vram_shared = Arc::new(std::sync::Mutex::new(None));
     {
         let v = Arc::clone(&vram_shared);
         std::thread::spawn(move || loop {
@@ -1279,55 +1450,70 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    let native_opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([348.0, 680.0])
-            .with_min_inner_size([332.0, 560.0])
-            .with_decorations(false)
-            .with_icon(
-                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icons/rust-serve.png"))
-                    .expect("decode icon"),
-            ),
-        ..Default::default()
-    };
+    if cli.headless {
+        println!(
+            "rust-serve headless: listening on 127.0.0.1:{} admin={} audit={} max_in_flight={} idle_stop_s={}",
+            state.cfg.router.port,
+            admin_enabled,
+            state.cfg.router.audit.enabled,
+            max_in_flight,
+            idle_stop_s,
+        );
+        rt.block_on(async {
+            let _ = tokio::signal::ctrl_c().await;
+        });
+    } else {
+        let gui_state = Arc::clone(&state);
+        let rt_handle = rt.handle().clone();
+        let native_opts = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([348.0, 680.0])
+                .with_min_inner_size([332.0, 560.0])
+                .with_decorations(false)
+                .with_icon(
+                    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icons/rust-serve.png"))
+                        .expect("decode icon"),
+                ),
+            ..Default::default()
+        };
 
-    eframe::run_native(
-        "RUST-SERVE",
-        native_opts,
-        Box::new(move |cc| {
-            apply_matte_theme(&cc.egui_ctx);
-            let Some(rs) = cc.wgpu_render_state.as_ref() else {
-                return Err("eframe must use wgpu renderer".into());
-            };
-            egui_glass::init(rs, 1);
-            let mut wallpaper = egui::ColorImage::filled([256, 256], egui::Color32::BLACK);
-            let max_radius = ((0.75_f32 * 0.75) + (0.82_f32 * 0.82)).sqrt();
-            for y in 0..256usize {
-                for x in 0..256usize {
-                    let fx = x as f32 / 255.0;
-                    let fy = y as f32 / 255.0;
-                    let radius = (((fx - 0.25).powi(2) + (fy - 0.18).powi(2)).sqrt() / max_radius)
-                        .clamp(0.0, 1.0);
-                    let (start, end, t) = if radius <= 0.55 {
-                        ([30.0_f32, 35.0, 42.0], [20.0_f32, 20.0, 23.0], radius / 0.55)
-                    } else {
-                        ([20.0_f32, 20.0, 23.0], [15.0_f32, 16.0, 19.0], (radius - 0.55) / 0.45)
-                    };
-                    let channel = |i: usize| (start[i] + (end[i] - start[i]) * t).round() as u8;
-                    wallpaper[(x, y)] = Color32::from_rgb(channel(0), channel(1), channel(2));
+        eframe::run_native(
+            "RUST-SERVE",
+            native_opts,
+            Box::new(move |cc| {
+                apply_matte_theme(&cc.egui_ctx);
+                let Some(rs) = cc.wgpu_render_state.as_ref() else {
+                    return Err("eframe must use wgpu renderer".into());
+                };
+                egui_glass::init(rs, 1);
+                let mut wallpaper = egui::ColorImage::filled([256, 256], egui::Color32::BLACK);
+                let max_radius = ((0.75_f32 * 0.75) + (0.82_f32 * 0.82)).sqrt();
+                for y in 0..256usize {
+                    for x in 0..256usize {
+                        let fx = x as f32 / 255.0;
+                        let fy = y as f32 / 255.0;
+                        let radius = (((fx - 0.25).powi(2) + (fy - 0.18).powi(2)).sqrt() / max_radius)
+                            .clamp(0.0, 1.0);
+                        let (start, end, t) = if radius <= 0.55 {
+                            ([30.0_f32, 35.0, 42.0], [20.0_f32, 20.0, 23.0], radius / 0.55)
+                        } else {
+                            ([20.0_f32, 20.0, 23.0], [15.0_f32, 16.0, 19.0], (radius - 0.55) / 0.45)
+                        };
+                        let channel = |i: usize| (start[i] + (end[i] - start[i]) * t).round() as u8;
+                        wallpaper[(x, y)] = Color32::from_rgb(channel(0), channel(1), channel(2));
+                    }
                 }
-            }
-            egui_glass::set_backdrop(&cc.egui_ctx, rs, &wallpaper);
-            Ok(Box::new(ServeApp::new(
-                &cc.egui_ctx,
-                Arc::clone(&gui_state),
-                rt_handle.clone(),
-                Arc::clone(&vram_shared),
-            )))
-        }),
-    )
-    .map_err(|e| anyhow::anyhow!("eframe: {}", e))?;
-
+                egui_glass::set_backdrop(&cc.egui_ctx, rs, &wallpaper);
+                Ok(Box::new(ServeApp::new(
+                    &cc.egui_ctx,
+                    Arc::clone(&gui_state),
+                    rt_handle.clone(),
+                    Arc::clone(&vram_shared),
+                )))
+            }),
+        )
+        .map_err(|e| anyhow::anyhow!("eframe: {}", e))?;
+    }
     let _ = shutdown_tx.send(true);
     rt.block_on(async {
         if tokio::time::timeout(Duration::from_secs(3), &mut server).await.is_err() {
@@ -1338,10 +1524,49 @@ fn main() -> anyhow::Result<()> {
             slots_poller.abort();
             let _ = slots_poller.await;
         }
+        if let Some(mut h) = idle_watcher.take() {
+            if tokio::time::timeout(Duration::from_secs(1), &mut h).await.is_err() {
+                h.abort();
+                let _ = h.await;
+            }
+        }
     });
     rt.block_on(state.mgr.stop_all());
+    drop(state);
+    if let Some(handle) = audit_handle {
+        let _ = rt.block_on(tokio::time::timeout(Duration::from_secs(2), handle));
+    }
     rt.shutdown_background();
     Ok(())
+}
+
+fn register_headless_scanned_models(state: &router::AppState) {
+    if state.cfg.scan_roots.is_empty() {
+        return;
+    }
+    let (results, _truncated) = scan::scan_discovered_capped(&state.cfg.scan_roots);
+    let installed_engines: HashSet<String> = state
+        .cfg
+        .engines
+        .iter()
+        .filter(|e| {
+            router::effective_enabled(state, e) && {
+                let cmd = router::effective_cmd(state, e);
+                !cmd.trim().is_empty() && !cmd.contains("CHANGE-ME")
+            }
+        })
+        .map(|e| e.name.clone())
+        .collect();
+    let custom = locks::read_recover(&state.custom_args).clone();
+    let mut selected = HashMap::new();
+    let scan::ScannedCatalog { registered, .. } = scan::build_scanned_catalog(
+        state,
+        &installed_engines,
+        &custom,
+        &results,
+        &mut selected,
+    );
+    state.register_models(registered);
 }
 #[cfg(test)]
 mod tests {
@@ -1421,6 +1646,9 @@ use crate::scan::{build_scanned_catalog, scan_discovered, DiscModel};
                 port: 8090,
                 auto_swap: false,
                 swap: Default::default(),
+                admin_api: false,
+                audit: Default::default(),
+                governance: Default::default(),
             },
             engines: vec![prismml, official],
             scan_roots: Vec::new(),
@@ -1494,6 +1722,14 @@ use crate::scan::{build_scanned_catalog, scan_discovered, DiscModel};
             last_served: std::sync::Mutex::new(HashMap::new()),
             custom_args: std::sync::RwLock::new(HashMap::new()),
             external_state: std::sync::Mutex::new(HashMap::new()),
+            audit_tx: None,
+            audit_dropped: std::sync::atomic::AtomicU64::new(0),
+            audit_ring: std::sync::Mutex::new(VecDeque::new()),
+            last_activity: std::sync::Mutex::new(Instant::now()),
+            started_at: Instant::now(),
+            headless: false,
+            admin_enabled: false,
+            vram: Arc::new(std::sync::Mutex::new(None)),
             tps_hist: std::sync::Mutex::new(router::TpsHistory::default()),
             tps_last_meta: std::sync::Mutex::new(None),
             tps_live: std::sync::Mutex::new(router::LiveSlotState::default()),
@@ -1808,5 +2044,77 @@ use crate::scan::{build_scanned_catalog, scan_discovered, DiscModel};
             Some(sub.join("standalone.gguf").to_string_lossy().as_ref())
         );
         assert!(resolve_launch_path(&sub.to_string_lossy(), "Missing").is_none());
+    }
+    fn cli_args(args: &[&str]) -> Result<CliArgs, String> {
+        parse_cli_args(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn parse_cli_headless_full_flags() {
+        let cli = cli_args(&[
+            "--headless",
+            "--port",
+            "9000",
+            "--admin",
+            "--audit-log",
+            "logs/a.jsonl",
+            "custom.toml",
+        ])
+        .expect("full flag parse");
+        assert!(cli.headless);
+        assert_eq!(cli.port, Some(9000));
+        assert_eq!(cli.admin, Some(true));
+        assert_eq!(cli.audit_log, Some(PathBuf::from("logs/a.jsonl")));
+        assert_eq!(cli.config_path, Some(PathBuf::from("custom.toml")));
+        assert!(!cli.show_version);
+    }
+
+    #[test]
+    fn parse_cli_no_admin_and_version() {
+        let cli = cli_args(&["--no-admin"]).expect("no-admin parse");
+        assert_eq!(cli.admin, Some(false));
+        assert!(cli_args(&["--version"]).unwrap().show_version);
+        assert!(cli_args(&["-V"]).unwrap().show_version);
+    }
+
+    #[test]
+    fn parse_cli_unknown_and_invalid_values_error() {
+        assert!(cli_args(&["--bogus"]).is_err());
+        assert!(cli_args(&["--port"]).is_err());
+        assert!(cli_args(&["--port", "not-a-port"]).is_err());
+        assert!(cli_args(&["--port", "99999"]).is_err());
+    }
+
+    #[test]
+    fn parse_cli_positional_config_path_compat() {
+        let cli = cli_args(&["my-engines.toml"]).expect("positional parse");
+        assert_eq!(cli.config_path, Some(PathBuf::from("my-engines.toml")));
+        assert!(!cli.headless);
+        assert!(cli_args(&["a.toml", "b.toml"]).is_err());
+    }
+
+    #[test]
+    fn headless_startup_registers_scanned_models_from_scan_roots() {
+        let tmp = TempDir::new("headless-scan");
+        write_bytes(&tmp.0.join("demo-model.gguf"), 1024);
+        let mut cfg = test_catalog_config();
+        cfg.scan_roots = vec![tmp.0.to_string_lossy().into_owned()];
+        let routable: HashSet<String> = [
+            "llama-official".to_string(),
+            "llama-prismml".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let state = test_app_state(cfg, routable);
+        assert!(locks::read_recover(&state.registered_models).is_empty());
+
+        register_headless_scanned_models(&state);
+
+        let reg = locks::read_recover(&state.registered_models);
+        assert!(
+            reg.contains_key("demo-model"),
+            "expected demo-model to be registered, got: {:?}",
+            reg.keys().collect::<Vec<_>>()
+        );
     }
 }

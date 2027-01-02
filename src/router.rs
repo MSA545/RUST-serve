@@ -68,6 +68,22 @@ pub struct AppState {
     pub tps_live: std::sync::Mutex<LiveSlotState>,
     /// External-engine lifecycle state by engine name.
     pub external_state: std::sync::Mutex<HashMap<String, ExternalStatus>>,
+    /// Audit channel (None = audit disabled); writer spawned by main.
+    pub audit_tx: Option<tokio::sync::mpsc::Sender<crate::audit::AuditEvent>>,
+    /// Count of audit events dropped due to bounded-channel backpressure.
+    pub audit_dropped: std::sync::atomic::AtomicU64,
+    /// In-memory ring of recent audit events for /admin/audit/tail.
+    pub audit_ring: std::sync::Mutex<std::collections::VecDeque<crate::audit::AuditEvent>>,
+    /// Last request activity (entry or stream completion); read by idle-stop watcher.
+    pub last_activity: std::sync::Mutex<std::time::Instant>,
+    /// Router process start time, for uptime reporting.
+    pub started_at: std::time::Instant,
+    /// True when running with --headless (no GUI).
+    pub headless: bool,
+    /// True when /admin routes should be mounted.
+    pub admin_enabled: bool,
+    /// Shared VRAM snapshot (used_gib, total_gib) filled by the poller thread in main.
+    pub vram: std::sync::Arc<std::sync::Mutex<Option<(f64, f64)>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,6 +261,67 @@ impl Drop for FlightGuard {
     fn drop(&mut self) {
         self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// Touch `last_activity` for idle-stop bookkeeping.
+pub fn touch_activity(s: &AppState) {
+    *crate::locks::lock_recover(&s.last_activity) = std::time::Instant::now();
+}
+
+/// Reserve an in-flight slot with a CAS check against `governance.max_in_flight`.
+/// `max == 0` means unlimited. On saturation, returns a 429 response
+/// (`Retry-After: 1`) and records a 429 audit event.
+fn try_acquire_flight(s: &Shared) -> Result<FlightGuard, Response> {
+    let max = s.cfg.router.governance.max_in_flight;
+    if max > 0 {
+        let reserved = s.in_flight.try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+            if cur < max { Some(cur + 1) } else { None }
+        }).is_ok();
+        if !reserved {
+            crate::audit::record_audit(&s, crate::audit::AuditEvent {
+                ts_utc: crate::audit::utc_now_rfc3339(),
+                req_id: crate::audit::next_req_id(),
+                method: "POST".to_string(),
+                path: "/v1/chat/completions".to_string(),
+                engine: String::new(),
+                engine_kind: String::new(),
+                model: String::new(),
+                stream: false,
+                status: 429,
+                prompt_n: None,
+                cache_n: None,
+                completion_tokens: None,
+                prompt_ms: None,
+                predicted_ms: None,
+                wall_ms: 0,
+                error: Some("max_in_flight limit reached".to_string()),
+            });
+            return Err(Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header("Retry-After", "1")
+                .body(Body::from(r#"{"error":"max_in_flight limit reached"}"#))
+                .unwrap_or_else(|_| Response::new(Body::empty())));
+        }
+        return Ok(FlightGuard(s.clone()));
+    }
+    Ok(FlightGuard::acquire(s.clone()))
+}
+
+/// Parse a `timings` object from a stream tail, returning (prompt_ms, predicted_ms, predicted_n)
+/// for audit purposes. Reuses `Timings` deserialization; returns `None` if no timings found.
+pub fn extract_audit_timings(tail: &[u8]) -> Option<(Option<f64>, Option<f64>, Option<u32>)> {
+    const NEEDLE: &[u8] = b"\"timings\"";
+    let mut end = tail.len();
+    while end >= NEEDLE.len() {
+        let Some(pos) = tail[..end].windows(NEEDLE.len()).rposition(|w| w == NEEDLE) else { break; };
+        if let Some(obj) = extract_json_object(&tail[pos + NEEDLE.len()..]) {
+            if let Ok(t) = serde_json::from_slice::<Timings>(obj) {
+                return Some((t.prompt_ms, t.predicted_ms, t.predicted_n.map(|v| v as u32)));
+            }
+        }
+        end = pos;
+    }
+    None
 }
 
 /// RAII draining flag: set true pas enter, false pas drop.
@@ -767,6 +844,11 @@ struct Timings {
     #[serde(default)]
     predicted_per_second: Option<f32>,
     #[serde(default)]
+    prompt_ms: Option<f64>,
+    #[serde(default)]
+    predicted_ms: Option<f64>,
+    #[serde(default)]
+    predicted_n: Option<u64>,
     prompt_n: Option<u32>,
     #[serde(default)]
     cache_n: Option<u32>,
@@ -895,6 +977,11 @@ struct GuardedStream<S> {
     recorded: bool,
     model: String,
     engine: String,
+    req_id: String,
+    endpoint: String,
+    status: u16,
+    stream: bool,
+    started: std::time::Instant,
 }
 impl<S, B, E> Stream for GuardedStream<S>
 where
@@ -915,27 +1002,66 @@ where
                 self.tail.clear();
             }
             Poll::Ready(None) => {
-                if self.capture && !self.errored && !self.recorded {
-                    self.recorded = true;
-                    if let Some(sample) = extract_timings_sample(&self.tail) {
-                        let model = std::mem::take(&mut self.model);
-                        let engine = std::mem::take(&mut self.engine);
-                        record_tps(&self.guard.0, sample, model, engine);
-                    }
-                }
+                self.finish(true);
             }
             Poll::Pending => {}
         }
         poll
     }
 }
-
+impl<S> GuardedStream<S> {
+    fn finish(&mut self, clean_eof: bool) {
+        if self.recorded { return; }
+        self.recorded = true;
+        let state = &self.guard.0;
+        let mut sample_opt = None;
+        if clean_eof && self.capture && !self.errored {
+            sample_opt = extract_timings_sample(&self.tail);
+        }
+        if let Some(sample) = sample_opt {
+            record_tps(state, sample, self.model.clone(), self.engine.clone());
+        }
+        let (prompt_ms, predicted_ms, completion_tokens) = if clean_eof && self.capture && !self.errored {
+            extract_audit_timings(&self.tail).unwrap_or((None, None, None))
+        } else { (None, None, None) };
+        let (prompt_n, cache_n) = if clean_eof && self.capture && !self.errored {
+            sample_opt.map(|s| (Some(s.prompt_n), Some(s.cache_n))).unwrap_or((None, None))
+        } else { (None, None) };
+        crate::audit::record_audit(state, crate::audit::AuditEvent {
+            ts_utc: crate::audit::utc_now_rfc3339(),
+            req_id: std::mem::take(&mut self.req_id),
+            method: "POST".to_string(),
+            path: self.endpoint.clone(),
+            engine: self.engine.clone(),
+            engine_kind: "llama".to_string(),
+            model: self.model.clone(),
+            stream: self.stream,
+            status: self.status,
+            prompt_n,
+            cache_n,
+            completion_tokens,
+            prompt_ms,
+            predicted_ms,
+            wall_ms: self.started.elapsed().as_millis() as u64,
+            error: if self.errored { Some("stream error".to_string()) } else if !clean_eof { Some("client_disconnected".to_string()) } else { None },
+        });
+        touch_activity(state);
+    }
+}
+impl<S> Drop for GuardedStream<S> {
+    fn drop(&mut self) {
+        if !self.recorded { self.finish(false); }
+    }
+}
 pub fn router(state: Shared) -> Router {
-    Router::new()
+    let mut r = Router::new()
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat))
-        .route("/v1/*tail", any(passthrough_v1))
-        .with_state(state)
+        .route("/v1/*tail", any(passthrough_v1));
+    if state.admin_enabled {
+        r = r.merge(crate::admin::admin_routes());
+    }
+    r.with_state(state)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1570,12 +1696,16 @@ async fn chat(State(s): State<Shared>, mut headers: HeaderMap, body: Json<Value>
         while s.draining.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let g = FlightGuard::acquire(s.clone());
-        if s.draining.load(Ordering::SeqCst) {
-            drop(g);
-            continue;
+        match try_acquire_flight(&s) {
+            Ok(g) => {
+                if s.draining.load(Ordering::SeqCst) {
+                    drop(g);
+                    continue;
+                }
+                break g;
+            }
+            Err(resp) => return resp,
         }
-        break g;
     };
 
     // auto_swap=true + (engine belum jalan ATAU model beda di engine --model) -> swap.
@@ -1588,7 +1718,21 @@ async fn chat(State(s): State<Shared>, mut headers: HeaderMap, body: Json<Value>
                 return (status, Json(json!({ "error": msg }))).into_response();
             }
         }
-        guard = FlightGuard::acquire(s.clone());
+        guard = loop {
+            while s.draining.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            match try_acquire_flight(&s) {
+                Ok(g) => {
+                    if s.draining.load(Ordering::SeqCst) {
+                        drop(g);
+                        continue;
+                    }
+                    break g;
+                }
+                Err(resp) => return resp,
+            }
+        };
     }
 
     forward(&s, &cfg, model.to_string(), body, guard).await
@@ -1601,6 +1745,7 @@ async fn forward(
     body: Json<Value>,
     guard: FlightGuard,
 ) -> Response {
+    let started = std::time::Instant::now();
     let url = format!("http://127.0.0.1:{}/v1/chat/completions", cfg.port);
     match state.http.post(&url).json(&body.0).send().await {
         Ok(r) => {
@@ -1609,6 +1754,11 @@ async fn forward(
             if let Some(ct) = r.headers().get(reqwest::header::CONTENT_TYPE) {
                 builder = builder.header(reqwest::header::CONTENT_TYPE, ct.clone());
             }
+            let is_stream = r
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
             let stream = GuardedStream {
                 inner: Box::pin(r.bytes_stream()),
                 guard,
@@ -1618,6 +1768,11 @@ async fn forward(
                 recorded: false,
                 model,
                 engine: cfg.name.clone(),
+                req_id: crate::audit::next_req_id(),
+                endpoint: "/v1/chat/completions".to_string(),
+                status: status.as_u16(),
+                stream: is_stream,
+                started,
             };
             builder
                 .body(Body::from_stream(stream))
@@ -1633,15 +1788,74 @@ async fn forward(
 
 struct ProxyGuardedStream<S> {
     inner: Pin<Box<S>>,
-    _guard: FlightGuard,
+    guard: FlightGuard,
+    tail: Vec<u8>,
+    errored: bool,
+    recorded: bool,
+    req_id: String,
+    endpoint: String,
+    engine: String,
+    engine_kind: String,
+    model: String,
+    status: u16,
+    stream: bool,
+    started: std::time::Instant,
 }
 impl<S, B, E> Stream for ProxyGuardedStream<S>
 where
     S: Stream<Item = Result<B, E>> + Send + 'static,
+    B: AsRef<[u8]>,
 {
     type Item = Result<B, E>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.inner.as_mut().poll_next(cx)
+        let poll = self.inner.as_mut().poll_next(cx);
+        match &poll {
+            Poll::Ready(Some(Ok(chunk))) => append_tail(&mut self.tail, chunk.as_ref()),
+            Poll::Ready(Some(Err(_))) => {
+                self.errored = true;
+                self.tail.clear();
+            }
+            Poll::Ready(None) => self.finish(true),
+            Poll::Pending => {}
+        }
+        poll
+    }
+}
+impl<S> ProxyGuardedStream<S> {
+    fn finish(&mut self, clean_eof: bool) {
+        if self.recorded { return; }
+        self.recorded = true;
+        let state = &self.guard.0;
+        let (prompt_ms, predicted_ms, completion_tokens) = if clean_eof && !self.errored {
+            extract_audit_timings(&self.tail).unwrap_or((None, None, None))
+        } else { (None, None, None) };
+        let (prompt_n, cache_n) = if clean_eof && !self.errored {
+            extract_timings_sample(&self.tail).map(|s| (Some(s.prompt_n), Some(s.cache_n))).unwrap_or((None, None))
+        } else { (None, None) };
+        crate::audit::record_audit(state, crate::audit::AuditEvent {
+            ts_utc: crate::audit::utc_now_rfc3339(),
+            req_id: std::mem::take(&mut self.req_id),
+            method: "POST".to_string(),
+            path: self.endpoint.clone(),
+            engine: self.engine.clone(),
+            engine_kind: self.engine_kind.clone(),
+            model: self.model.clone(),
+            stream: self.stream,
+            status: self.status,
+            prompt_n,
+            cache_n,
+            completion_tokens,
+            prompt_ms,
+            predicted_ms,
+            wall_ms: self.started.elapsed().as_millis() as u64,
+            error: if self.errored { Some("stream error".to_string()) } else if !clean_eof { Some("client_disconnected".to_string()) } else { None },
+        });
+        touch_activity(state);
+    }
+}
+impl<S> Drop for ProxyGuardedStream<S> {
+    fn drop(&mut self) {
+        if !self.recorded { self.finish(false); }
     }
 }
 
@@ -1665,13 +1879,18 @@ async fn proxy_external(
         while state.draining.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let g = FlightGuard::acquire(state.clone());
-        if state.draining.load(Ordering::SeqCst) {
-            drop(g);
-            continue;
+        match try_acquire_flight(state) {
+            Ok(g) => {
+                if state.draining.load(Ordering::SeqCst) {
+                    drop(g);
+                    continue;
+                }
+                break g;
+            }
+            Err(resp) => return resp,
         }
-        break g;
     };
+    touch_activity(state);
     if !ready_external(state, &eng.name) || !state.mgr.is_running(&eng.name).await {
         let mut map = crate::locks::lock_recover(&state.external_state);
         if map.get(&eng.name) == Some(&ExternalStatus::Ready) {
@@ -1681,6 +1900,10 @@ async fn proxy_external(
         drop(guard);
         return (StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("external engine '{}' is not running", eng.name) }))).into_response();
     }
+    let started = std::time::Instant::now();
+    let peek_model = if method != Method::GET && method != Method::HEAD {
+        serde_json::from_slice::<Value>(&body).ok().and_then(|v| v.get("model").and_then(|m| m.as_str().map(String::from)))
+    } else { None };
     let url = format!("http://127.0.0.1:{}{}", eng.port, path_and_query);
     let mut req = state.http.request(method, &url);
     let override_auth = eng.api_key.as_deref().filter(|k| !k.is_empty());
@@ -1702,7 +1925,26 @@ async fn proxy_external(
                     builder = builder.header(name.clone(), value.clone());
                 }
             }
-            let stream = ProxyGuardedStream { inner: Box::pin(r.bytes_stream()), _guard: guard };
+            let is_stream = r
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+            let stream = ProxyGuardedStream {
+                inner: Box::pin(r.bytes_stream()),
+                guard,
+                tail: Vec::new(),
+                errored: false,
+                recorded: false,
+                req_id: crate::audit::next_req_id(),
+                endpoint: path_and_query.to_string(),
+                engine: eng.name.clone(),
+                engine_kind: "external".to_string(),
+                model: peek_model.unwrap_or_else(|| eng.model_id.clone().unwrap_or_default()),
+                status: status.as_u16(),
+                stream: is_stream,
+                started,
+            };
             builder
                 .body(Body::from_stream(stream))
                 .unwrap_or_else(|_| Response::new(Body::empty()))
@@ -1747,12 +1989,125 @@ async fn passthrough_v1(State(s): State<Shared>, req: Request) -> Response {
         _ => (StatusCode::BAD_REQUEST, Json(json!({ "error": "multiple ready external engines; specify model" }))).into_response(),
     }
 }
-/// Cap per entry melindungi dari zip bomb; metadata `size` dicek dulu, lalu
+/// Start an engine via the same choke point as the GUI Start button.
+pub async fn admin_start_engine(s: &Shared, name: &str, model_override: Option<String>) -> Result<serde_json::Value, (StatusCode, String)> {
+    let eng = s.cfg.engines.iter().find(|e| e.name == name).cloned()
+        .ok_or((StatusCode::NOT_FOUND, format!("unknown engine '{name}'")))?;
+    if !effective_enabled(s, &eng) {
+        return Err((StatusCode::BAD_REQUEST, format!("engine '{name}' is disabled")));
+    }
+    match eng.kind {
+        EngineKind::External => {
+            start_external(s, name).await?;
+            Ok(json!({ "ok": true, "engine": name, "model": eng.model_id }))
+        }
+        EngineKind::Llama => {
+            let active = crate::locks::lock_recover(&s.active_model).clone();
+            let mut model_id = model_override.filter(|m| !m.is_empty())
+                .or_else(|| active.as_ref().and_then(|(m, e)| if e == &eng.name { Some(m.clone()) } else { None }))
+                .unwrap_or_default();
+            if model_id.is_empty() {
+                if let Some(first) = crate::locks::read_recover(&s.routable)
+                    .iter()
+                    .filter_map(|n| s.cfg.engines.iter().find(|e| &e.name == n))
+                    .filter(|e| e.name == name)
+                    .flat_map(|e| &e.models)
+                    .find(|m| !m.non_routable)
+                {
+                    model_id = first.id.clone();
+                }
+            }
+            let model_path = if model_id.is_empty() { None } else {
+                eng.models.iter().find(|m| m.id == model_id).and_then(|m| m.path.clone())
+                    .or_else(|| crate::locks::read_recover(&s.registered_models).get(&model_id).cloned())
+            };
+            let _swap = s.swap_lock.lock().await;
+            spawn_and_wait(s, &eng, &model_id, model_path.as_deref()).await?;
+            Ok(json!({ "ok": true, "engine": name, "model": model_id }))
+        }
+    }
+}
+
+/// Stop an engine gracefully, using the kind-specific path.
+pub async fn admin_stop_engine(s: &Shared, name: &str) -> Result<serde_json::Value, (StatusCode, String)> {
+    let eng = s.cfg.engines.iter().find(|e| e.name == name).cloned()
+        .ok_or((StatusCode::NOT_FOUND, format!("unknown engine '{name}'")))?;
+    match eng.kind {
+        EngineKind::External => {
+            stop_external(s, name).await;
+            Ok(json!({ "ok": true, "engine": name }))
+        }
+        EngineKind::Llama => {
+            let _swap = s.swap_lock.lock().await;
+            {
+                let _drain = DrainGuard::enter(Arc::clone(s));
+                let deadline = Instant::now() + Duration::from_secs(s.cfg.router.swap.drain_timeout_s);
+                while s.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+            s.mgr.stop(name).await;
+            {
+                let mut active = crate::locks::lock_recover(&s.active_model);
+                if active.as_ref().is_some_and(|(_, e)| e == name) { *active = None; }
+            }
+            Ok(json!({ "ok": true, "engine": name }))
+        }
+    }
+}
+
+/// Stop every running engine without shutting down the router.
+pub async fn admin_stop_all(s: &Shared) -> Result<serde_json::Value, (StatusCode, String)> {
+    let _swap = s.swap_lock.lock().await;
+    {
+        let _drain = DrainGuard::enter(Arc::clone(s));
+        let deadline = Instant::now() + Duration::from_secs(s.cfg.router.swap.drain_timeout_s);
+        while s.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    s.mgr.stop_all().await;
+    *crate::locks::lock_recover(&s.active_model) = None;
+    crate::locks::lock_recover(&s.external_state).clear();
+    Ok(json!({ "ok": true }))
+}
+
+/// Background watcher: stop all engines after `idle_stop_s` seconds of inactivity.
+pub fn run_idle_stop_watcher(state: Shared, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let idle_stop_s = state.cfg.router.governance.idle_stop_s;
+        if idle_stop_s == 0 { return; }
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() { return; }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                    let idle = crate::locks::lock_recover(&state.last_activity).elapsed()
+                        >= Duration::from_secs(idle_stop_s);
+                    if state.in_flight.load(Ordering::SeqCst) == 0 && !state.draining.load(Ordering::SeqCst) && idle {
+                        let _swap = state.swap_lock.lock().await;
+                        let still_idle = crate::locks::lock_recover(&state.last_activity).elapsed()
+                            >= Duration::from_secs(idle_stop_s);
+                        if state.in_flight.load(Ordering::SeqCst) == 0 && !state.draining.load(Ordering::SeqCst) && still_idle {
+                            if !state.mgr.running_names().await.is_empty() {
+                                state.mgr.stop_all().await;
+                                *crate::locks::lock_recover(&state.active_model) = None;
+                                crate::locks::lock_recover(&state.external_state).clear();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
 /// `take(cap + 1)` memaksa enforcement walau metadata bohong. CRC32 zip
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
 use crate::toml_edit::set_toml_field;
 use crate::update::{
     copy_cudart, extract_zip, extract_zip_capped, run_llama_update,
@@ -1887,6 +2242,14 @@ use crate::update::{
             tps_last_meta: Default::default(),
             tps_live: Default::default(),
             external_state: Default::default(),
+            audit_tx: None,
+            audit_dropped: AtomicU64::new(0),
+            audit_ring: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            last_activity: std::sync::Mutex::new(Instant::now()),
+            started_at: Instant::now(),
+            headless: false,
+            admin_enabled: false,
+            vram: Arc::new(std::sync::Mutex::new(None)),
             http: http_client(),
         }
     }
@@ -1897,7 +2260,7 @@ use crate::update::{
         eng.enabled = false;
         eng.cmd = "CHANGE-ME".into();
         let cfg = Config {
-            router: crate::config::RouterCfg { port: 8090, auto_swap: false, swap: Default::default() },
+            router: crate::config::RouterCfg { port: 8090, auto_swap: false, swap: Default::default(), admin_api: false, audit: Default::default(), governance: Default::default() },
             engines: vec![eng.clone()],
             scan_roots: vec![],
         };
@@ -1917,6 +2280,9 @@ use crate::update::{
                 port: 8090,
                 auto_swap: false,
                 swap: Default::default(),
+                admin_api: false,
+                audit: Default::default(),
+                governance: Default::default(),
             },
             engines: vec![
                 test_engine(
@@ -2026,6 +2392,9 @@ use crate::update::{
                 port: 8090,
                 auto_swap: false,
                 swap: Default::default(),
+                admin_api: false,
+                audit: Default::default(),
+                governance: Default::default(),
             },
             engines: vec![disabled_llama, no_model, llama_ok],
             scan_roots: vec![],
@@ -2060,6 +2429,9 @@ use crate::update::{
                 port: 8090,
                 auto_swap: false,
                 swap: Default::default(),
+                admin_api: false,
+                audit: Default::default(),
+                governance: Default::default(),
             },
             engines: vec![test_engine(
                 "llama-official",
@@ -2091,6 +2463,14 @@ use crate::update::{
             tps_last_meta: Default::default(),
             tps_live: Default::default(),
             external_state: Default::default(),
+            audit_tx: None,
+            audit_dropped: AtomicU64::new(0),
+            audit_ring: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            last_activity: std::sync::Mutex::new(Instant::now()),
+            started_at: Instant::now(),
+            headless: false,
+            admin_enabled: false,
+            vram: Arc::new(std::sync::Mutex::new(None)),
             http: http_client(),
         });
         let resp = chat(
@@ -2118,6 +2498,9 @@ use crate::update::{
                 port: 8090,
                 auto_swap: false,
                 swap: Default::default(),
+                admin_api: false,
+                audit: Default::default(),
+                governance: Default::default(),
             },
             engines: vec![prismml, llama],
             scan_roots: vec![],
@@ -2146,6 +2529,14 @@ use crate::update::{
             tps_last_meta: Default::default(),
             tps_live: Default::default(),
             external_state: Default::default(),
+            audit_tx: None,
+            audit_dropped: AtomicU64::new(0),
+            audit_ring: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            last_activity: std::sync::Mutex::new(Instant::now()),
+            started_at: Instant::now(),
+            headless: false,
+            admin_enabled: false,
+            vram: Arc::new(std::sync::Mutex::new(None)),
             http: http_client(),
         };
         state.register_models([
@@ -2273,7 +2664,7 @@ use crate::update::{
     #[test]
     fn apply_preferred_keeps_last_served_engine_when_still_valid() {
         let cfg = Config {
-            router: crate::config::RouterCfg { port: 8090, auto_swap: true, swap: Default::default() },
+            router: crate::config::RouterCfg { port: 8090, auto_swap: true, swap: Default::default(), admin_api: false, audit: Default::default(), governance: Default::default() },
             engines: vec![test_engine("llama-official", vec![]), test_engine("llama-alt", vec![])],
             scan_roots: vec![],
         };
@@ -2351,6 +2742,9 @@ use crate::update::{
                 port: 8090,
                 auto_swap: false,
                 swap: Default::default(),
+                admin_api: false,
+                audit: Default::default(),
+                governance: Default::default(),
             },
             engines: vec![llama_official, llama_prismml, static_eng],
             scan_roots: vec![],
@@ -2484,6 +2878,9 @@ use crate::update::{
                 port: 8090,
                 auto_swap: false,
                 swap: Default::default(),
+                admin_api: false,
+                audit: Default::default(),
+                governance: Default::default(),
             },
             engines: vec![no_repo],
             scan_roots: vec![],
@@ -2512,6 +2909,14 @@ use crate::update::{
             tps_last_meta: Default::default(),
             tps_live: Default::default(),
             external_state: Default::default(),
+            audit_tx: None,
+            audit_dropped: AtomicU64::new(0),
+            audit_ring: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            last_activity: std::sync::Mutex::new(Instant::now()),
+            started_at: Instant::now(),
+            headless: false,
+            admin_enabled: false,
+            vram: Arc::new(std::sync::Mutex::new(None)),
             http: http_client(),
         });
 
@@ -2545,6 +2950,9 @@ use crate::update::{
                 port: 8090,
                 auto_swap: false,
                 swap: Default::default(),
+                admin_api: false,
+                audit: Default::default(),
+                governance: Default::default(),
             },
             engines: vec![llama, prismml],
             scan_roots: vec![],
@@ -2603,6 +3011,9 @@ use crate::update::{
                     drain_timeout_s: 1,
                     swap_timeout_s: 10,
                 },
+                admin_api: false,
+                audit: Default::default(),
+                governance: Default::default(),
             },
             engines: vec![engine],
             scan_roots: vec![],
@@ -2633,6 +3044,14 @@ use crate::update::{
             tps_last_meta: Default::default(),
             tps_live: Default::default(),
             external_state: Default::default(),
+            audit_tx: None,
+            audit_dropped: AtomicU64::new(0),
+            audit_ring: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            last_activity: std::sync::Mutex::new(Instant::now()),
+            started_at: Instant::now(),
+            headless: false,
+            admin_enabled: false,
+            vram: Arc::new(std::sync::Mutex::new(None)),
             http: http_client(),
         })
     }
@@ -2737,6 +3156,9 @@ use crate::update::{
                     port: 8090,
                     auto_swap: true,
                     swap: Default::default(),
+                    admin_api: false,
+                    audit: Default::default(),
+                    governance: Default::default(),
                 },
                 engines: vec![eng.clone()],
                 scan_roots: vec![],
@@ -2805,7 +3227,7 @@ use crate::update::{
     fn record_tps_caps_history_at_limit() {
         let state = test_state(
             Config {
-                router: crate::config::RouterCfg { port: 8090, auto_swap: false, swap: Default::default() },
+                router: crate::config::RouterCfg { port: 8090, auto_swap: false, swap: Default::default(), admin_api: false, audit: Default::default(), governance: Default::default() },
                 engines: vec![],
                 scan_roots: vec![],
             },
@@ -2837,7 +3259,7 @@ use crate::update::{
         let make_state = || {
             Arc::new(test_state(
                 Config {
-                    router: crate::config::RouterCfg { port: 8090, auto_swap: false, swap: Default::default() },
+                    router: crate::config::RouterCfg { port: 8090, auto_swap: false, swap: Default::default(), admin_api: false, audit: Default::default(), governance: Default::default() },
                     engines: vec![],
                     scan_roots: vec![],
                 },
@@ -2857,6 +3279,11 @@ use crate::update::{
             recorded: false,
             model: "m1".into(),
             engine: "llama-official".into(),
+            req_id: "test".into(),
+            endpoint: "/v1/chat/completions".into(),
+            status: 200,
+            stream: false,
+            started: Instant::now(),
         };
         let mut got = Vec::new();
         while let Some(item) = s.next().await {
@@ -2887,6 +3314,11 @@ use crate::update::{
             recorded: false,
             model: "m1".into(),
             engine: "llama-official".into(),
+            req_id: "test".into(),
+            endpoint: "/v1/chat/completions".into(),
+            status: 200,
+            stream: false,
+            started: Instant::now(),
         };
         while let Some(_) = s.next().await {}
         assert!(crate::locks::lock_recover(&st.tps_hist).is_empty());
@@ -2902,6 +3334,11 @@ use crate::update::{
             recorded: false,
             model: "m1".into(),
             engine: "llama-official".into(),
+            req_id: "test".into(),
+            endpoint: "/v1/chat/completions".into(),
+            status: 200,
+            stream: false,
+            started: Instant::now(),
         };
         while let Some(_) = s.next().await {}
         assert!(crate::locks::lock_recover(&st.tps_hist).is_empty());
@@ -2917,6 +3354,11 @@ use crate::update::{
             recorded: false,
             model: "m1".into(),
             engine: "llama-official".into(),
+            req_id: "test".into(),
+            endpoint: "/v1/chat/completions".into(),
+            status: 200,
+            stream: false,
+            started: Instant::now(),
         };
         assert!(s.next().await.is_some());
         drop(s);
@@ -3013,7 +3455,7 @@ use crate::update::{
     fn record_tps_decouples_prefill_and_decode_series() {
         let state = test_state(
             Config {
-                router: crate::config::RouterCfg { port: 8090, auto_swap: false, swap: Default::default() },
+                router: crate::config::RouterCfg { port: 8090, auto_swap: false, swap: Default::default(), admin_api: false, audit: Default::default(), governance: Default::default() },
                 engines: vec![],
                 scan_roots: vec![],
             },
@@ -3052,7 +3494,7 @@ use crate::update::{
         ext.args = vec!["--model".into(), "x.gguf".into()];
         ext.model_id = Some("ext-model".into());
         let cfg = Config {
-            router: crate::config::RouterCfg { port: 8090, auto_swap: false, swap: Default::default() },
+            router: crate::config::RouterCfg { port: 8090, auto_swap: false, swap: Default::default(), admin_api: false, audit: Default::default(), governance: Default::default() },
             engines: vec![ext.clone()],
             scan_roots: vec![],
         };
@@ -3077,7 +3519,7 @@ use crate::update::{
         stopped.kind = EngineKind::External;
         stopped.model_id = Some("stopped-model".into());
         let cfg = Config {
-            router: crate::config::RouterCfg { port: 8090, auto_swap: false, swap: Default::default() },
+            router: crate::config::RouterCfg { port: 8090, auto_swap: false, swap: Default::default(), admin_api: false, audit: Default::default(), governance: Default::default() },
             engines: vec![ext, starting, stopping, stopped],
             scan_roots: vec![],
         };
@@ -3161,6 +3603,9 @@ use crate::update::{
                 port: 0,
                 auto_swap: true,
                 swap: Default::default(),
+                admin_api: false,
+                audit: Default::default(),
+                governance: Default::default(),
             },
             engines: vec![ext],
             scan_roots: vec![],
@@ -3220,5 +3665,58 @@ use crate::update::{
 
         router_task.abort();
         up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn try_acquire_flight_cas_limit_returns_429_and_releases_on_drop() {
+        let cfg = Config {
+            router: crate::config::RouterCfg { port: 8090, auto_swap: false, swap: Default::default(), admin_api: false, audit: Default::default(), governance: crate::config::GovernanceCfg { max_in_flight: 1, idle_stop_s: 0 } },
+            engines: vec![],
+            scan_roots: vec![],
+        };
+        let state = Arc::new(test_state(cfg, HashSet::new()));
+        let g1 = try_acquire_flight(&state).expect("first acquire must succeed");
+        assert_eq!(state.in_flight.load(Ordering::SeqCst), 1);
+        let err = match try_acquire_flight(&state) {
+            Ok(_) => panic!("second acquire must 429"),
+            Err(r) => r,
+        };
+        assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.headers().get("Retry-After").and_then(|v| v.to_str().ok()), Some("1"));
+        drop(g1);
+        assert_eq!(state.in_flight.load(Ordering::SeqCst), 0);
+        let g2 = try_acquire_flight(&state).expect("acquire after drop must succeed");
+        drop(g2);
+    }
+
+    #[test]
+    fn extract_audit_timings_parses_prompt_predicted_ms_and_n() {
+        let raw = br#"{"choices":[],"timings":{"cache_n":0,"prompt_n":158,"prompt_ms":138.567,"prompt_per_second":1140.24,"predicted_n":4,"predicted_ms":43.21,"predicted_per_second":92.16}}"#;
+        let (prompt_ms, predicted_ms, predicted_n) = extract_audit_timings(raw).expect("audit timings expected");
+        assert!((prompt_ms.unwrap() - 138.567).abs() < 0.001);
+        assert!((predicted_ms.unwrap() - 43.21).abs() < 0.001);
+        assert_eq!(predicted_n, Some(4));
+        assert!(extract_audit_timings(br#"{"choices":[]}"#).is_none());
+    }
+
+    #[tokio::test]
+    async fn idle_stop_watcher_does_not_stop_while_in_flight() {
+        let state = Arc::new(test_state(
+            Config {
+                router: crate::config::RouterCfg { port: 8090, auto_swap: false, swap: Default::default(), admin_api: false, audit: Default::default(), governance: crate::config::GovernanceCfg { max_in_flight: 0, idle_stop_s: 1 } },
+                engines: vec![],
+                scan_roots: vec![],
+            },
+            HashSet::new(),
+        ));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let _watcher = run_idle_stop_watcher(Arc::clone(&state), shutdown_rx);
+        let held = FlightGuard::acquire(Arc::clone(&state));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(state.in_flight.load(Ordering::SeqCst), 1);
+        drop(held);
+        let _ = shutdown_tx.send(true);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(state.in_flight.load(Ordering::SeqCst), 0);
     }
 }

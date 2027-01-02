@@ -1,6 +1,43 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+
+fn default_true() -> bool { true }
+fn default_audit_path() -> String { "logs/audit.jsonl".to_string() }
+fn default_rotate_mb() -> u64 { 50 }
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AuditCfg {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_audit_path")]
+    pub path: String,
+    #[serde(default = "default_rotate_mb")]
+    pub rotate_mb: u64,
+    #[serde(default = "default_true")]
+    pub redact_prompts: bool,
+}
+
+impl Default for AuditCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: default_audit_path(),
+            rotate_mb: default_rotate_mb(),
+            redact_prompts: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct GovernanceCfg {
+    #[serde(default)]
+    pub max_in_flight: usize,
+    #[serde(default)]
+    pub idle_stop_s: u64,
+}
 
 #[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +63,12 @@ pub struct RouterCfg {
     pub auto_swap: bool,
     #[serde(default)]
     pub swap: SwapCfg,
+    #[serde(default)]
+    pub admin_api: bool,
+    #[serde(default)]
+    pub audit: AuditCfg,
+    #[serde(default)]
+    pub governance: GovernanceCfg,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -151,6 +194,15 @@ impl Config {
     }
 
     fn finalize_and_validate(&mut self) -> anyhow::Result<()> {
+        if self.router.audit.enabled && self.router.audit.rotate_mb == 0 {
+            anyhow::bail!("router.audit.rotate_mb must be > 0 when audit is enabled");
+        }
+        if !self.router.audit.redact_prompts {
+            anyhow::bail!("router.audit.redact_prompts must remain true");
+        }
+        if self.router.governance.idle_stop_s > 0 && self.router.governance.idle_stop_s < 30 {
+            anyhow::bail!("router.governance.idle_stop_s must be 0 (disabled) or >= 30");
+        }
         for e in &mut self.engines {
             if e.kind == EngineKind::External && e.ready_path.is_none() {
                 e.ready_path = Some("/health".to_string());
@@ -182,7 +234,7 @@ impl Config {
         Ok(())
     }
 
-    fn validate_ports(&self) -> anyhow::Result<()> {
+    pub(crate) fn validate_ports(&self) -> anyhow::Result<()> {
         let mut seen: HashMap<u16, &str> = HashMap::new();
         for e in &self.engines {
             if !e.enabled {
@@ -386,5 +438,97 @@ enabled = true
         let cfg = parse_and_validate(raw).expect("legacy config should parse");
         assert_eq!(cfg.engines[0].kind, EngineKind::Llama);
         assert!(cfg.engines[0].ready_path.is_none());
+    }
+
+    #[test]
+    fn backward_compat_defaults_for_v040_router_fields() {
+        let raw = r#"
+engines = []
+[router]
+port = 8090
+"#;
+        let cfg = parse_and_validate(raw).expect("config without v0.4.0 fields must parse");
+        assert!(!cfg.router.admin_api);
+        assert!(!cfg.router.audit.enabled);
+        assert_eq!(cfg.router.audit.path, "logs/audit.jsonl");
+        assert_eq!(cfg.router.audit.rotate_mb, 50);
+        assert!(cfg.router.audit.redact_prompts);
+        assert_eq!(cfg.router.governance.max_in_flight, 0);
+        assert_eq!(cfg.router.governance.idle_stop_s, 0);
+    }
+
+    #[test]
+    fn denies_unknown_fields_in_audit_and_governance() {
+        let bad_audit = r#"
+engines = []
+[router]
+port = 8090
+[router.audit]
+enabled = true
+bogus = 1
+"#;
+        assert!(parse_and_validate(bad_audit).is_err());
+
+        let bad_gov = r#"
+engines = []
+[router]
+port = 8090
+[router.governance]
+max_in_flight = 4
+bogus = 1
+"#;
+        assert!(parse_and_validate(bad_gov).is_err());
+    }
+
+    #[test]
+    fn validates_audit_and_governance_constraints() {
+        let zero_rotate = r#"
+engines = []
+[router]
+port = 8090
+[router.audit]
+enabled = true
+rotate_mb = 0
+"#;
+        let err = parse_and_validate(zero_rotate).unwrap_err().to_string();
+        assert!(err.contains("rotate_mb"), "unexpected err: {err}");
+
+        let no_redact = r#"
+engines = []
+[router]
+port = 8090
+[router.audit]
+redact_prompts = false
+"#;
+        let err = parse_and_validate(no_redact).unwrap_err().to_string();
+        assert!(err.contains("redact_prompts"), "unexpected err: {err}");
+
+        let short_idle = r#"
+engines = []
+[router]
+port = 8090
+[router.governance]
+idle_stop_s = 10
+"#;
+        let err = parse_and_validate(short_idle).unwrap_err().to_string();
+        assert!(err.contains("idle_stop_s"), "unexpected err: {err}");
+
+        let ok_zero = r#"
+engines = []
+[router]
+port = 8090
+[router.governance]
+idle_stop_s = 0
+"#;
+        assert!(parse_and_validate(ok_zero).is_ok());
+
+        let ok_thirty = r#"
+engines = []
+[router]
+port = 8090
+[router.governance]
+idle_stop_s = 30
+"#;
+        assert!(parse_and_validate(ok_thirty).is_ok());
     }
 }

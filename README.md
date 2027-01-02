@@ -79,6 +79,54 @@ cargo run --release
 
 > **Note:** Do not run external `llama-server` scripts on the same ports concurrently while RUST-SERVE is managing engine lifecycles.
 
+## Headless Mode (v0.4.0)
+
+Run the router without the GUI window (automation, benchmarks, Task Scheduler):
+
+```powershell
+rust-serve.exe --headless
+rust-serve.exe --headless --port 9000 --config engines.toml --audit-log logs/audit.jsonl
+```
+
+| Flag | Effect |
+| --- | --- |
+| `--headless` | Skip the `eframe` GUI; wait for `Ctrl+C` and shut down cleanly. |
+| `--config <path>` | Config file (a single positional path still works). |
+| `--port <u16>` | Override the router port for this session (re-validated against engine ports). |
+| `--audit-log <path>` | Enable JSONL audit logging to this path, even if `[router.audit].enabled = false`. |
+| `--admin` / `--no-admin` | Force the loopback Admin API on/off (default: on in `--headless`, otherwise `[router].admin_api`). |
+| `--version` / `-V` | Print the version and exit. |
+
+Audit and governance are configured under `[router]` (all optional; old configs keep working):
+
+```toml
+[router]
+admin_api = false
+
+[router.audit]
+enabled = false
+path = "logs/audit.jsonl"
+rotate_mb = 50
+redact_prompts = true
+
+[router.governance]
+max_in_flight = 0   # 0 = unlimited; >0 returns HTTP 429 when saturated
+idle_stop_s = 0     # 0 = disabled; >0 auto-stops engines after N idle seconds
+```
+
+Audit records are one JSON object per request (latency, token counts, engine, model, status) — never prompt or completion text — and rotate at `rotate_mb` to a single `.1` backup.
+
+When enabled, the loopback-only Admin API (`127.0.0.1` only, no auth/TLS) exposes:
+
+| Endpoint | Effect |
+| --- | --- |
+| `GET /admin/status` | Router summary: version, uptime, in-flight, VRAM, audit drops. |
+| `GET /admin/engines` | Engine list with running state, port, and version. |
+| `POST /admin/engines/:name/start` | Start an engine (body: optional `{"model": "..."}`), same path as the GUI Start button. |
+| `POST /admin/engines/:name/stop` | Gracefully stop one engine. |
+| `POST /admin/stop-all` | Stop all engines, keep the router running. |
+| `GET /admin/audit/tail?n=50` | Last `n` audit events (max 200). |
+
 ## External Engines & Disclaimer
 
 RUST-SERVE is architected primarily for **`llama.cpp` and its forks**, where first-class features live (GGUF discovery, per-model custom CLI profiles, live `/slots` TPS telemetry, built-in GitHub release updates with `cudart` staging, and single-active auto-swap).

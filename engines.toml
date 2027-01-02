@@ -9,6 +9,17 @@ auto_swap = true          # single-active: swap engine pas ada request model dor
 drain_timeout_s = 30
 swap_timeout_s = 150
 
+# Optional v0.4.0 settings (commented out = defaults; uncomment to enable).
+# admin_api = false          # expose loopback /admin/* (on by default in --headless)
+# [router.audit]
+# enabled = false
+# path = "logs/audit.jsonl"
+# rotate_mb = 50
+# redact_prompts = true
+# [router.governance]
+# max_in_flight = 0          # 0 = unlimited; >0 returns HTTP 429 when saturated
+# idle_stop_s = 0            # 0 = disabled; >0 auto-stops engines after N idle seconds
+
 # --- llama.cpp official ---
 [[engines]]
 name = "llama-official"
