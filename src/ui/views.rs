@@ -2225,28 +2225,40 @@ impl crate::ServeApp {
                                 ui.painter().circle_filled(dr.center(), 3.5, dot_col);
                                 ui.add_space(6.0);
                                 ui.label(egui::RichText::new(&e.name).size(11.5).strong().color(FG));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let sub = if running {
-                                        let active_m = locks::lock_recover(&self.state.active_model)
-                                            .clone()
-                                            .and_then(|(m, eng)| {
-                                                if eng == e.name { Some(m) } else { None }
-                                            });
-                                        let m = active_m
-                                            .as_deref()
-                                            .or_else(|| e.models.first().map(|m| m.id.as_str()))
-                                            .unwrap_or("active");
-                                        format!(":{} · {}", e.port, m)
-                                    } else {
-                                        format!(":{} · idle", e.port)
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(sub)
-                                            .size(9.5)
-                                            .monospace()
-                                            .color(MUTED),
-                                    );
-                                });
+                                ui.add_space(8.0);
+                                let right_w = ui.available_width().max(40.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(right_w, 16.0),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        let sub = if running {
+                                            let active_m = locks::lock_recover(&self.state.active_model)
+                                                .clone()
+                                                .and_then(|(m, eng)| {
+                                                    if eng == e.name { Some(m) } else { None }
+                                                });
+                                            let m = active_m
+                                                .as_deref()
+                                                .or_else(|| e.models.first().map(|m| m.id.as_str()))
+                                                .unwrap_or("active");
+                                            format!(":{} · {}", e.port, m)
+                                        } else {
+                                            format!(":{} · idle", e.port)
+                                        };
+                                        let resp = ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&sub)
+                                                    .size(9.5)
+                                                    .monospace()
+                                                    .color(MUTED),
+                                            )
+                                            .truncate(),
+                                        );
+                                        if running {
+                                            resp.on_hover_text(&sub);
+                                        }
+                                    },
+                                );
                             });
                             ui.add_space(5.0);
                             if idx + 1 < installed_engines.len() {
